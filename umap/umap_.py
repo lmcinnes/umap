@@ -4017,6 +4017,16 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 y_full = check_array(
                     y, ensure_2d=False, ensure_all_finite=ensure_all_finite
                 )
+                if y_full.dtype == object:
+                    # check_array converts an object array of strings to float and
+                    # fails, but lets a pandas categorical of strings through as an
+                    # object array that numba cannot type.
+                    raise ValueError(
+                        "The labels in y must be numbers, but they have the dtype "
+                        "object, as a pandas categorical of strings does. Convert "
+                        "them to numbers first, for example with "
+                        "pandas.Categorical.codes."
+                    )
                 y_ = y_full[index] if self._data_was_uniqued else y_full
             if self.target_metric == "categorical":
                 if self.target_weight < 1.0:

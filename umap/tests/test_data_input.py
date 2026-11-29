@@ -152,6 +152,22 @@ def test_fit_transform_and_update_with_sparse_array_input(
     np.testing.assert_allclose(embedding, expected_embedding)
 
 
+def test_fit_with_string_categorical_labels_raises_value_error():
+    pd = pytest.importorskip("pandas")
+    rng = np.random.RandomState(42)
+    data = rng.random_sample((50, 5))
+    labels = pd.Series(["a", "b", "c", "d", "e"] * 10).astype("category")
+
+    with pytest.raises(ValueError, match="labels in y must be numbers"):
+        UMAP(n_neighbors=5, n_epochs=10, random_state=42).fit(data, y=labels)
+
+    # The codes of the categories work, and so do categories of numbers.
+    UMAP(n_neighbors=5, n_epochs=10, random_state=42).fit(data, y=labels.cat.codes)
+    UMAP(n_neighbors=5, n_epochs=10, random_state=42).fit(
+        data, y=pd.Series([1, 2, 3, 4, 5] * 10).astype("category")
+    )
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
