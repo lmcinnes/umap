@@ -154,6 +154,37 @@ def test_fuzzy_simplicial_set_matches_sparse_expression(mix_ratio):
     np.testing.assert_array_equal(result_dists.toarray(), expected_dists.toarray())
 
 
+@pytest.mark.parametrize("force_approximation", [False, True])
+def test_transform_graph_ignores_distances_above_disconnection_distance(
+    force_approximation,
+):
+    near = np.array([0.03, 0.12, 0.22, 0.37, 0.55], dtype=np.float32)
+    far = np.linspace(1.05, 1.35, 7, dtype=np.float32)
+    query = np.zeros((1, 1), dtype=np.float32)
+
+    def transform_graph(far_points):
+        data = np.concatenate((near, far_points)).reshape(-1, 1)
+        model = UMAP(
+            n_neighbors=8,
+            n_epochs=10,
+            n_jobs=1,
+            random_state=4,
+            init="random",
+            compatibility_layout=True,
+            force_approximation_algorithm=force_approximation,
+            nearest_neighbor_backend="pynndescent",
+            disconnection_distance=1.0,
+            transform_mode="graph",
+        ).fit(data)
+        return model.transform(query).toarray()[0]
+
+    close_outliers = transform_graph(far)
+    distant_outliers = transform_graph(far + 5)
+    assert np.all(close_outliers[: len(near)] > 0)
+    assert np.all(close_outliers[len(near) :] == 0)
+    np.testing.assert_array_equal(close_outliers, distant_outliers)
+
+
 def test_transform_cache_uses_equal_input_copy_and_detects_mutation():
     data, _ = make_blobs(
         n_samples=40,
