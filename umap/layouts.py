@@ -1455,28 +1455,25 @@ def _create_alpha_schedule(optimizer, n_epochs, initial_alpha, good_initializati
             n_warm_up_epochs = int(min(n_epochs / 2, 100))
 
         if good_initialization:
-            return np.concatenate(
-                [
-                    [
-                        (0.5 * initial_alpha - 0.1)
-                        * (1.0 - (float(n) / float(n_warm_up_epochs))) ** 2
-                        + 0.1
-                        for n in range(n_warm_up_epochs)
-                    ],
-                    [
-                        0.15
-                        * (
-                            1.0
-                            - (
-                                float(n - n_warm_up_epochs)
-                                / float(n_epochs - n_warm_up_epochs)
-                            )
-                        )
-                        + 0.05
-                        for n in range(n_warm_up_epochs, n_epochs)
-                    ],
-                ]
-            )
+            # A good initialization is already close to the final layout, so use
+            # a short linear warm-up (avoids Adam's uniform full-size first steps)
+            # followed by a cosine decay. The whole schedule scales with
+            # initial_alpha: peak 0.1 * initial_alpha, final 0.025 * initial_alpha.
+            peak = 0.1 * initial_alpha
+            final = 0.025 * initial_alpha
+            n_ramp_epochs = min(n_epochs, max(3, int(0.05 * n_epochs)))
+            schedule = np.empty(n_epochs, dtype=np.float64)
+            for n in range(n_epochs):
+                if n < n_ramp_epochs:
+                    schedule[n] = peak * (n + 1.0) / (n_ramp_epochs + 1.0)
+                else:
+                    progress = float(n - n_ramp_epochs) / float(
+                        max(n_epochs - 1 - n_ramp_epochs, 1)
+                    )
+                    schedule[n] = final + (peak - final) * 0.5 * (
+                        1.0 + np.cos(np.pi * progress)
+                    )
+            return schedule
         else:
             return np.concatenate(
                 [
