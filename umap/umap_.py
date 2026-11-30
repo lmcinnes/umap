@@ -4545,6 +4545,12 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             # embeddings; only the largest value matters here.
             n_epochs = int(np.max(self.n_epochs) // 3.0)
 
+        if n_epochs == 0:
+            # Small explicit budgets can leave no transform optimization steps.
+            if _input_dtype is not None and np.issubdtype(_input_dtype, np.floating):
+                embedding = embedding.astype(_input_dtype, copy=False)
+            return embedding
+
         graph.data[graph.data < (graph.data.max() / float(n_epochs))] = 0.0
         graph.eliminate_zeros()
 

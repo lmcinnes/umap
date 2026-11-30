@@ -17,6 +17,39 @@ import umap.umap_ as umap_module
 MODERN_OPTIMIZERS = ("adam", "momentum")
 
 
+@pytest.mark.parametrize("n_epochs", [0, 2, [0, 2]])
+@pytest.mark.parametrize("compatibility_layout", [True, False])
+def test_zero_transform_epochs_preserve_initial_embedding(
+    monkeypatch, n_epochs, compatibility_layout
+):
+    rng = np.random.default_rng(54)
+    data = rng.normal(size=(32, 4))
+    query = rng.normal(size=(4, 4))
+    model = UMAP(
+        n_epochs=n_epochs,
+        n_neighbors=6,
+        init="random",
+        random_state=19,
+        n_jobs=1,
+        compatibility_layout=compatibility_layout,
+    ).fit(data)
+    initial_embeddings = []
+    init = umap_module.init_graph_transform
+
+    def capture_initialization(graph, embedding):
+        initial = init(graph, embedding)
+        initial_embeddings.append(initial.copy())
+        return initial
+
+    monkeypatch.setattr(umap_module, "init_graph_transform", capture_initialization)
+    with np.errstate(divide="raise", invalid="raise"):
+        transformed = model.transform(query)
+
+    (initial,) = initial_embeddings
+    assert transformed.dtype == query.dtype
+    np.testing.assert_array_equal(transformed, initial)
+
+
 def sparse_blobs(n_samples):
     data, _ = make_blobs(
         n_samples=n_samples,
