@@ -4,7 +4,8 @@
 import numba
 import numpy as np
 import scipy.stats
-from sklearn.metrics import pairwise_distances
+
+from umap.utils import FASTMATH_FLAGS
 
 _mock_identity = np.eye(2, dtype=np.float64)
 _mock_cost = 1.0 - _mock_identity
@@ -45,7 +46,7 @@ def softmax(z):
     return out
 
 
-@numba.njit(fastmath=True)
+@numba.njit(fastmath=FASTMATH_FLAGS)
 def euclidean(x, y):
     r"""Standard euclidean distance.
 
@@ -58,7 +59,7 @@ def euclidean(x, y):
     return np.sqrt(result)
 
 
-@numba.njit(fastmath=True)
+@numba.njit(fastmath=FASTMATH_FLAGS)
 def euclidean_grad(x, y):
     r"""Standard euclidean distance and its gradient.
 
@@ -89,7 +90,7 @@ def standardised_euclidean(x, y, sigma=_mock_ones):
     return np.sqrt(result)
 
 
-@numba.njit(fastmath=True)
+@numba.njit(fastmath=FASTMATH_FLAGS)
 def standardised_euclidean_grad(x, y, sigma=_mock_ones):
     r"""Euclidean distance standardised against a vector of standard
     deviations per coordinate with gradient.
@@ -548,7 +549,7 @@ def haversine(x, y):
     sin_lat = np.sin(0.5 * (x[0] - y[0]))
     sin_long = np.sin(0.5 * (x[1] - y[1]))
     result = np.sqrt(sin_lat**2 + np.cos(x[0]) * np.cos(y[0]) * sin_long**2)
-    return 2.0 * np.arcsin(result)
+    return 2.0 * np.arcsin(np.minimum(result, 1.0))
 
 
 @numba.njit()
@@ -621,7 +622,7 @@ def cosine(x, y):
         return 1.0 - (result / np.sqrt(norm_x * norm_y))
 
 
-@numba.njit(fastmath=True)
+@numba.njit(fastmath=FASTMATH_FLAGS)
 def cosine_grad(x, y):
     result = 0.0
     norm_x = 0.0
@@ -852,7 +853,7 @@ def ll_dirichlet(data1, data2):
     )
 
 
-@numba.njit(fastmath=True)
+@numba.njit(fastmath=FASTMATH_FLAGS)
 def symmetric_kl(x, y, z=1e-11):  # pragma: no cover
     r"""
     symmetrized KL divergence between two probability distributions
@@ -879,7 +880,7 @@ def symmetric_kl(x, y, z=1e-11):  # pragma: no cover
     return (kl1 + kl2) / 2
 
 
-@numba.njit(fastmath=True)
+@numba.njit(fastmath=FASTMATH_FLAGS)
 def symmetric_kl_grad(x, y, z=1e-11):  # pragma: no cover
     """
     symmetrized KL divergence and its gradient
@@ -911,7 +912,7 @@ def symmetric_kl_grad(x, y, z=1e-11):  # pragma: no cover
     return dist, grad
 
 
-@numba.njit(fastmath=True)
+@numba.njit(fastmath=FASTMATH_FLAGS)
 def correlation_grad(x, y):
     n = x.shape[0]
 
@@ -962,7 +963,7 @@ def correlation_grad(x, y):
     return dist, grad
 
 
-@numba.njit(fastmath=True)
+@numba.njit(fastmath=FASTMATH_FLAGS)
 def sinkhorn_distance(
     x, y, M=_mock_identity, cost=_mock_cost, maxiter=64
 ):  # pragma: no cover
@@ -988,7 +989,7 @@ def sinkhorn_distance(
     return result
 
 
-@numba.njit(fastmath=True)
+@numba.njit(fastmath=FASTMATH_FLAGS)
 def spherical_gaussian_energy_grad(x, y):  # pragma: no cover
     mu_1 = x[0] - y[0]
     mu_2 = x[1] - y[1]
@@ -1006,7 +1007,7 @@ def spherical_gaussian_energy_grad(x, y):  # pragma: no cover
     return dist, grad
 
 
-@numba.njit(fastmath=True)
+@numba.njit(fastmath=FASTMATH_FLAGS)
 def diagonal_gaussian_energy_grad(x, y):  # pragma: no cover
     mu_1 = x[0] - y[0]
     mu_2 = x[1] - y[1]
@@ -1041,7 +1042,7 @@ def diagonal_gaussian_energy_grad(x, y):  # pragma: no cover
     return dist, grad
 
 
-@numba.njit(fastmath=True)
+@numba.njit(fastmath=FASTMATH_FLAGS)
 def gaussian_energy_grad(x, y):  # pragma: no cover
     mu_1 = x[0] - y[0]
     mu_2 = x[1] - y[1]
@@ -1129,7 +1130,7 @@ def gaussian_energy_grad(x, y):  # pragma: no cover
     return dist, grad
 
 
-@numba.njit(fastmath=True)
+@numba.njit(fastmath=FASTMATH_FLAGS)
 def spherical_gaussian_grad(x, y):  # pragma: no cover
     mu_1 = x[0] - y[0]
     mu_2 = x[1] - y[1]
@@ -1159,7 +1160,8 @@ def spherical_gaussian_grad(x, y):  # pragma: no cover
 
 def get_discrete_params(data, metric):
     if metric == "ordinal":
-        return {"support_size": float(data.max() - data.min()) / 2.0}
+        support_size = float(data.max() - data.min()) / 2.0
+        return {"support_size": support_size if support_size != 0 else 1.0}
     elif metric == "count":
         min_count = scipy.stats.tmin(data)
         max_count = scipy.stats.tmax(data)
@@ -1174,7 +1176,10 @@ def get_discrete_params(data, metric):
         max_length = scipy.stats.tmax(lengths)
         max_dist = max_length / 1.5  # heuristic
         normalisation = max_dist / 2.0  # heuristic
-        return {"normalisation": normalisation, "max_dist": max_dist / 2.0}  # heuristic
+        return {
+            "normalisation": normalisation if normalisation != 0 else 1.0,
+            "max_dist": max_dist / 2.0,
+        }  # heuristic
 
     else:
         return {}
@@ -1278,7 +1283,7 @@ def levenshtein(x, y, normalisation=1.0, max_distance=20):
         if np.min(v0) > max_distance:
             return float(max_distance) / normalisation
 
-    return float(v0[y_len]) / normalisation
+    return float(min(v0[y_len], max_distance)) / normalisation
 
 
 @numba.njit()
@@ -1305,6 +1310,12 @@ def levenshtein_myers_ascii(x, y, normalisation=1.0, max_distance=20):
 
     if abs(x_len - y_len) > max_distance:
         return float(max_distance) / normalisation
+
+    # An empty x would make top_bit below 1 << -1, which is undefined
+    if x_len == 0:
+        return float(y_len) / normalisation
+    if y_len == 0:
+        return float(x_len) / normalisation
 
     # Myers' bit-parallel algorithm is limited to word size
     # fall back to levenshtein if words are large
@@ -1510,13 +1521,14 @@ def chunked_parallel_special_metric(X, Y=None, metric=hellinger, chunk_size=16):
 def pairwise_special_metric(
     X, Y=None, metric="hellinger", kwds=None, ensure_all_finite=True
 ):
+    from sklearn.metrics import pairwise_distances  # deferred: costly at import
     if callable(metric):
         if kwds is not None:
             kwd_vals = tuple(kwds.values())
         else:
             kwd_vals = ()
 
-        @numba.njit(fastmath=True)
+        @numba.njit(fastmath=FASTMATH_FLAGS)
         def _partial_metric(_X, _Y=None):
             return metric(_X, _Y, *kwd_vals)
 
@@ -1525,6 +1537,14 @@ def pairwise_special_metric(
         )
     else:
         special_metric_func = named_distances[metric]
+        if kwds:
+            kwd_vals = tuple(kwds.values())
+
+            @numba.njit(fastmath=FASTMATH_FLAGS)
+            def _partial_metric(_X, _Y):
+                return special_metric_func(_X, _Y, *kwd_vals)
+
+            return parallel_special_metric(X, Y, metric=_partial_metric)
     return parallel_special_metric(X, Y, metric=special_metric_func)
 
 
@@ -1538,39 +1558,93 @@ def _symmetric_pairwise_distances(X, metric, result):
         result[i, i] = metric(X[i], X[i])
 
 
-_symmetric_pairwise_kernels = {}
+def _rectangular_pairwise_distances(X, Y, metric, result):
+    for i in range(X.shape[0]):
+        for j in range(Y.shape[0]):
+            result[i, j] = metric(X[i], Y[j])
 
 
-def numba_aware_pairwise_distances(X, metric, **kwds):
+_pairwise_kernels = {}
+
+
+def _pairwise_kernel(loop, arg_types):
+    """Compile ``loop`` once per argument signature and cache it."""
+    key = (loop, numba.types.void(*arg_types))
+    kernel = _pairwise_kernels.get(key)
+    if kernel is None:
+        kernel = numba.njit(key[1], nogil=True)(loop)
+        _pairwise_kernels[key] = kernel
+    return kernel
+
+
+def _is_numba_loopable(A):
+    return (
+        isinstance(A, np.ndarray)
+        and A.ndim == 2
+        and A.shape[0] > 0
+        and A.dtype in (np.float32, np.float64)
+        and np.all(np.isfinite(A))
+    )
+
+
+def _float_return_type(metric, row_type):
+    """The metric's return type for two rows, or None if numba cannot give a float."""
+    try:
+        metric.compile((row_type, row_type))
+    except (RuntimeError, TypeError, numba.core.errors.NumbaError):
+        # e.g. an explicit-signature metric has compilation disabled
+        return None
+    overload = metric.overloads.get((row_type, row_type))
+    if overload is None:
+        return None
+    return_type = overload.signature.return_type
+    # sklearn casts other outputs (ints, ...) with its own rounding; leave those to it
+    if return_type not in (numba.types.float32, numba.types.float64):
+        return None
+    return return_type
+
+
+def numba_aware_pairwise_distances(X, metric, Y=None, **kwds):
     """Same output as sklearn's ``pairwise_distances``; numba metrics loop in numba."""
+    from sklearn.metrics import pairwise_distances  # deferred: costly at import
     if (
         kwds
         or not isinstance(metric, numba.core.registry.CPUDispatcher)
-        or not isinstance(X, np.ndarray)
-        or X.ndim != 2
-        or X.shape[0] == 0
-        or X.dtype not in (np.float32, np.float64)
-        or not np.all(np.isfinite(X))
+        or not _is_numba_loopable(X)
+        or (
+            Y is not None
+            and (
+                not _is_numba_loopable(Y)
+                or Y.shape[1] != X.shape[1]
+                or numba.typeof(Y[0]) != numba.typeof(X[0])
+            )
+        )
     ):
-        return pairwise_distances(X, metric=metric, **kwds)
+        return pairwise_distances(X, Y, metric=metric, **kwds)
+    row_type = numba.typeof(X[0])
+    return_type = _float_return_type(metric, row_type)
+    if return_type is None:
+        return pairwise_distances(X, Y, metric=metric)
     # The metric is passed as a function pointer so LLVM cannot inline it: an
     # inlined fastmath metric can vectorize (and round) differently from the
     # standalone call sklearn makes, which changes the last bit on x86.
-    row_type = numba.typeof(X[0])
-    metric.compile((row_type, row_type))
-    return_type = metric.overloads[(row_type, row_type)].signature.return_type
+    metric_type = numba.types.FunctionType(return_type(row_type, row_type))
     # The output dtype depends on the sklearn version (float64 before 1.8, the
-    # input dtype after), so take it from sklearn itself on a single row.
-    result_dtype = pairwise_distances(X[:1], metric=metric).dtype
-    result = np.empty((X.shape[0], X.shape[0]), dtype=result_dtype)
-    signature = numba.types.void(
-        numba.typeof(X),
-        numba.types.FunctionType(return_type(row_type, row_type)),
-        numba.typeof(result),
-    )
-    kernel = _symmetric_pairwise_kernels.get(signature)
-    if kernel is None:
-        kernel = numba.njit(signature, nogil=True)(_symmetric_pairwise_distances)
-        _symmetric_pairwise_kernels[signature] = kernel
-    kernel(X, metric, result)
+    # input dtype after), so take it from sklearn itself on one pair of rows.
+    Y_probe = X if Y is None else Y
+    result_dtype = pairwise_distances(X[:1], Y_probe[:1], metric=metric).dtype
+    if Y is None:
+        result = np.empty((X.shape[0], X.shape[0]), dtype=result_dtype)
+        kernel = _pairwise_kernel(
+            _symmetric_pairwise_distances,
+            (numba.typeof(X), metric_type, numba.typeof(result)),
+        )
+        kernel(X, metric, result)
+    else:
+        result = np.empty((X.shape[0], Y.shape[0]), dtype=result_dtype)
+        kernel = _pairwise_kernel(
+            _rectangular_pairwise_distances,
+            (numba.typeof(X), numba.typeof(Y), metric_type, numba.typeof(result)),
+        )
+        kernel(X, Y, metric, result)
     return result
