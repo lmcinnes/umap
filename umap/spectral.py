@@ -7,13 +7,10 @@ import numpy as np
 import scipy.linalg
 import scipy.sparse
 import scipy.sparse.csgraph
-from sklearn.decomposition import TruncatedSVD
-from sklearn.manifold import SpectralEmbedding
-from sklearn.metrics import pairwise_distances
-from sklearn.metrics.pairwise import _VALID_METRICS as SKLEARN_PAIRWISE_VALID_METRICS
 
 from umap.distances import pairwise_special_metric, SPECIAL_METRICS
 from umap.sparse import SPARSE_SPECIAL_METRICS, sparse_named_distances
+from umap.utils import ts
 
 
 def component_layout(
@@ -24,6 +21,8 @@ def component_layout(
     random_state,
     metric="euclidean",
     metric_kwds={},
+    compatibility_layout=True,
+    verbose=False,
 ):
     """Provide a layout relating the separate connected components. This is done
     by taking the centroid of each component and then performing a spectral embedding
@@ -53,12 +52,25 @@ def component_layout(
         If metric is 'precomputed', 'linkage' keyword can be used to specify
         'average', 'complete', or 'single' linkage. Default is 'average'
 
+    random_state: numpy RandomState or equivalent
+        A state capable being used as a numpy random state.
+
+    compatibility_layout: bool (optional, default True)
+        Whether to reproduce the umap-learn 0.5.x spectral computation exactly
+        (``True``), or use the faster 0.6 eigensolver formulation (``False``).
+
+    verbose: bool (optional, default False)
+        Whether to print out additional information during the computation.
+
     Returns
     -------
     component_embedding: array of shape (n_components, dim)
         The ``dim``-dimensional embedding of the ``n_components``-many
         connected components.
     """
+    from sklearn.manifold import SpectralEmbedding  # deferred: costly at import
+    from sklearn.metrics import pairwise_distances  # deferred: costly at import
+    from sklearn.metrics.pairwise import _VALID_METRICS as SKLEARN_PAIRWISE_VALID_METRICS  # deferred: costly at import
     if data is None:
         # We don't have data to work with; just guess
         return np.random.random(size=(n_components, dim)) * 10.0
@@ -86,25 +98,45 @@ def component_layout(
                 shape=(n_samples, n_components),
             )
             counts = np.asarray(membership.sum(axis=0)).ravel()
-            block_sums = np.asarray((membership.T @ data) @ membership)
+            block_sums = (membership.T @ data) @ membership
+            if scipy.sparse.issparse(block_sums):
+                block_sums = block_sums.toarray()
+            block_sums = np.asarray(block_sums)
             distance_matrix = block_sums / np.outer(counts, counts)
             np.fill_diagonal(distance_matrix, 0.0)
         else:
             if linkage == "complete":
-                reducer = np.max
+                reducer, reducer_ufunc = np.max, np.maximum
             elif linkage == "single":
-                reducer = np.min
+                reducer, reducer_ufunc = np.min, np.minimum
             else:
                 raise ValueError(
                     "Unrecognized linkage '%s'. Please choose from "
                     "'average', 'complete', or 'single'" % linkage
                 )
-            for c_i in range(n_components):
-                dm_i = data[component_labels == c_i]
-                for c_j in range(c_i + 1, n_components):
-                    dist = reducer(dm_i[:, component_labels == c_j])
-                    distance_matrix[c_i, c_j] = dist
-                    distance_matrix[c_j, c_i] = dist
+            if scipy.sparse.issparse(data):
+                for c_i in range(n_components):
+                    dm_i = data[component_labels == c_i]
+                    for c_j in range(c_i + 1, n_components):
+                        dist = reducer(dm_i[:, component_labels == c_j])
+                        distance_matrix[c_i, c_j] = dist
+                        distance_matrix[c_j, c_i] = dist
+            else:
+                # One pass per component instead of per pair: reduce the rows
+                # of c_i to one value per sample, then reduce those per later
+                # component with reduceat over the samples sorted by label.
+                data = np.asarray(data)
+                order = np.argsort(component_labels)
+                starts = np.searchsorted(
+                    component_labels[order], np.arange(n_components)
+                )
+                for c_i in range(n_components - 1):
+                    extremes = reducer_ufunc.reduce(
+                        data[component_labels == c_i], axis=0
+                    )
+                    dist = reducer_ufunc.reduceat(extremes[order], starts[c_i + 1 :])
+                    distance_matrix[c_i, c_i + 1 :] = dist
+                    distance_matrix[c_i + 1 :, c_i] = dist
     else:
         for label in range(n_components):
             component_centroids[label] = data[component_labels == label].mean(axis=0)
@@ -173,6 +205,8 @@ def multi_component_layout(
     init="random",
     tol=0.0,
     maxiter=0,
+    compatibility_layout=True,
+    verbose=False,
 ):
     """Specialised layout algorithm for dealing with graphs with many connected components.
     This will first find relative positions for the components by spectrally embedding
@@ -199,6 +233,9 @@ def multi_component_layout(
     dim: int
         The chosen embedding dimension.
 
+    random_state: numpy RandomState or equivalent
+        A state capable being used as a numpy random state.
+
     metric: string or callable (optional, default 'euclidean')
         The metric used to measure distances among the source data points.
 
@@ -219,63 +256,99 @@ def multi_component_layout(
         Number of iterations the numerical algorithm will go through at most as it
         attempts to compute the embedding.
 
+    compatibility_layout: bool (optional, default True)
+        Whether to reproduce the umap-learn 0.5.x spectral computation exactly
+        (``True``), or use the faster 0.6 eigensolver formulation (``False``).
+
+    verbose: bool (optional, default False)
+        Whether to print out additional information during the computation.
+
     Returns
     -------
     embedding: array of shape (n_samples, dim)
         The initial embedding of ``graph``.
     """
 
+    from sklearn.decomposition import TruncatedSVD  # deferred: costly at import
+    from sklearn.metrics import pairwise_distances  # deferred: costly at import
     result = np.empty((graph.shape[0], dim), dtype=np.float32)
 
-    if n_components > 2 * dim:
-        meta_embedding = component_layout(
-            data,
-            n_components,
-            component_labels,
-            dim,
-            random_state,
-            metric=metric,
-            metric_kwds=metric_kwds,
-        )
-    else:
-        k = int(np.ceil(n_components / 2.0))
-        base = np.hstack([np.eye(k), np.zeros((k, dim - k))])
-        meta_embedding = np.vstack([base, -base])[:n_components]
+    if True:
+        if verbose:
+            print(ts(), "Computing component meta-layout...")
 
-    graph_csr = graph.tocsr()  # hoisted: was rebuilt from scratch every iteration
-    for label in range(n_components):
-        component_graph = graph_csr[component_labels == label, :].tocsc()
-        component_graph = component_graph[:, component_labels == label].tocoo()
-
-        distances = pairwise_distances([meta_embedding[label]], meta_embedding)
-        data_range = distances[distances > 0.0].min() / 2.0
-
-        if component_graph.shape[0] < 2 * dim or component_graph.shape[0] <= dim + 1:
-            result[component_labels == label] = (
-                random_state.uniform(
-                    low=-data_range,
-                    high=data_range,
-                    size=(component_graph.shape[0], dim),
-                )
-                + meta_embedding[label]
-            )
-        else:
-            component_embedding = _spectral_layout(
-                data=None,
-                graph=component_graph,
-                dim=dim,
-                random_state=random_state,
+        if n_components > 2 * dim:
+            meta_embedding = component_layout(
+                data,
+                n_components,
+                component_labels,
+                dim,
+                random_state,
                 metric=metric,
                 metric_kwds=metric_kwds,
-                init=init,
-                tol=tol,
-                maxiter=maxiter,
             )
-            expansion = data_range / np.max(np.abs(component_embedding))
-            component_embedding *= expansion
-            result[component_labels == label] = (
-                component_embedding + meta_embedding[label]
-            )
+        else:
+            k = int(np.ceil(n_components / 2.0))
+            base = np.hstack([np.eye(k), np.zeros((k, dim - k))])
+            meta_embedding = np.vstack([base, -base])[:n_components]
+
+        graph_csr = graph.tocsr()  # hoisted: was rebuilt from scratch every iteration
+        for label in range(n_components):
+            component_graph = graph_csr[component_labels == label, :].tocsc()
+            component_graph = component_graph[:, component_labels == label].tocoo()
+
+            distances = pairwise_distances([meta_embedding[label]], meta_embedding)
+            data_range = distances[distances > 0.0].min() / 2.0
+
+            if (
+                component_graph.shape[0] < 2 * dim
+                or component_graph.shape[0] <= dim + 1
+            ):
+                result[component_labels == label] = (
+                    random_state.uniform(
+                        low=-data_range,
+                        high=data_range,
+                        size=(component_graph.shape[0], dim),
+                    )
+                    + meta_embedding[label]
+                )
+            else:
+                component_embedding = _spectral_layout(
+                    data=None,
+                    graph=component_graph,
+                    dim=dim,
+                    random_state=random_state,
+                    metric=metric,
+                    metric_kwds=metric_kwds,
+                    init=init,
+                    tol=tol,
+                    maxiter=maxiter,
+                    compatibility_layout=compatibility_layout,
+                    verbose=verbose,
+                )
+                expansion = data_range / np.max(np.abs(component_embedding))
+                component_embedding *= expansion
+                result[component_labels == label] = (
+                    component_embedding + meta_embedding[label]
+                )
+    else:
+        if verbose:
+            print(ts(), "Computing Laplacian...")
+        sqrt_deg = np.sqrt(np.asarray(graph.sum(axis=0)).squeeze())
+
+        # Normalized Laplacian
+        D = scipy.sparse.spdiags(1.0 / sqrt_deg, 0, graph.shape[0], graph.shape[0])
+        A = D * graph * D
+
+        if verbose:
+            print(ts(), "Computing SVD of Laplacian...")
+
+        X = TruncatedSVD(
+            n_components=dim + 1,
+            random_state=random_state,
+            # algorithm="arpack"
+        ).fit_transform(A)
+        result = X[:, 1:]
 
     return result
 
@@ -289,6 +362,8 @@ def spectral_layout(
     metric_kwds={},
     tol=0.0,
     maxiter=0,
+    compatibility_layout=True,
+    verbose=False,
 ):
     """
     Given a graph compute the spectral embedding of the graph. This is
@@ -316,6 +391,25 @@ def spectral_layout(
         Number of iterations the numerical algorithm will go through at most as it
         attempts to compute the embedding.
 
+    metric: string or callable (optional, default 'euclidean')
+        The metric used to measure distances among the source data points.
+        Used only if the multiple connected components are found in the
+        graph.
+
+    metric_kwds: dict (optional, default {})
+        Keyword arguments to be passed to the metric function.
+        If metric is 'precomputed', 'linkage' keyword can be used to specify
+        'average', 'complete', or 'single' linkage. Default is 'average'.
+        Used only if the multiple connected components are found in the
+        graph.
+
+    compatibility_layout: bool (optional, default True)
+        Whether to reproduce the umap-learn 0.5.x spectral computation exactly
+        (``True``), or use the faster 0.6 eigensolver formulation (``False``).
+
+    verbose: bool (optional, default False)
+        Whether to print out additional information during the computation.
+
     Returns
     -------
     embedding: array of shape (n_vertices, dim)
@@ -331,6 +425,8 @@ def spectral_layout(
         init="random",
         tol=tol,
         maxiter=maxiter,
+        verbose=verbose,
+        compatibility_layout=compatibility_layout,
     )
 
 
@@ -344,6 +440,8 @@ def tswspectral_layout(
     method=None,
     tol=0.0,
     maxiter=0,
+    compatibility_layout=True,
+    verbose=False,
 ):
     """Given a graph, compute the spectral embedding of the graph. This is
     simply the eigenvectors of the Laplacian of the graph. Here we use the
@@ -393,6 +491,13 @@ def tswspectral_layout(
         Number of iterations the numerical algorithm will go through at most as it
         attempts to compute the embedding.
 
+    compatibility_layout: bool (optional, default True)
+        Whether to reproduce the umap-learn 0.5.x spectral computation exactly
+        (``True``), or use the faster 0.6 eigensolver formulation (``False``).
+
+    verbose: bool (optional, default False)
+        Whether to print progress information.
+
     Returns
     -------
     embedding: array of shape (n_vertices, dim)
@@ -409,7 +514,31 @@ def tswspectral_layout(
         method=method,
         tol=tol,
         maxiter=maxiter,
+        compatibility_layout=compatibility_layout,
+        verbose=verbose,
     )
+
+
+def _spectral_initial_block(L, k, init, gen, random_state, sqrt_deg):
+    """Starting block of ``k`` vectors for LOBPCG."""
+    from sklearn.decomposition import TruncatedSVD  # deferred: costly at import
+    if init == "random":
+        X = gen.normal(size=(L.shape[0], k))
+    elif init == "tsvd":
+        X = TruncatedSVD(
+            n_components=k,
+            random_state=random_state,
+        ).fit_transform(L)
+    else:
+        raise ValueError(
+            "The init parameter must be either 'random' or 'tsvd': "
+            f"{init} is invalid."
+        )
+    # For such a normalized Laplacian, the first eigenvector is always
+    # proportional to sqrt(degrees). We thus replace the first t-SVD guess
+    # with the exact value.
+    X[:, 0] = sqrt_deg / np.linalg.norm(sqrt_deg)
+    return X
 
 
 def _spectral_layout(
@@ -423,6 +552,8 @@ def _spectral_layout(
     method=None,
     tol=0.0,
     maxiter=0,
+    compatibility_layout=True,
+    verbose=False,
 ):
     """General implementation of the spectral embedding of the graph, derived as
     a subset of the eigenvectors of the normalized Laplacian of the graph. The numerical
@@ -475,11 +606,17 @@ def _spectral_layout(
         Number of iterations the numerical algorithm will go through at most as it
         attempts to compute the embedding.
 
+    compatibility_layout: bool (optional, default True)
+        Whether to reproduce the umap-learn 0.5.x spectral computation exactly
+        (``True``), or use the faster 0.6 eigensolver formulation (``False``).
+
     Returns
     -------
     embedding: array of shape (n_vertices, dim)
         The spectral embedding of the graph.
     """
+    if verbose:
+        print(ts(), "Checking components for spectral layout...")
     n_samples = graph.shape[0]
     n_components, labels = scipy.sparse.csgraph.connected_components(graph)
 
@@ -493,16 +630,19 @@ def _spectral_layout(
             random_state,
             metric=metric,
             metric_kwds=metric_kwds,
+            compatibility_layout=compatibility_layout,
+            verbose=verbose,
         )
 
+    if verbose:
+        print(ts(), "Computing Laplacian...")
     sqrt_deg = np.sqrt(np.asarray(graph.sum(axis=0)).squeeze())
-    # standard Laplacian
-    # D = scipy.sparse.spdiags(diag_data, 0, graph.shape[0], graph.shape[0])
-    # L = D - graph
+
     # Normalized Laplacian
-    I = scipy.sparse.identity(graph.shape[0], dtype=np.float64)
     D = scipy.sparse.spdiags(1.0 / sqrt_deg, 0, graph.shape[0], graph.shape[0])
-    L = I - D * graph * D
+    A = D * graph * D
+    I = scipy.sparse.identity(graph.shape[0], dtype=np.float64)
+    L = I - A
     if not scipy.sparse.issparse(L):
         L = np.asarray(L)
 
@@ -520,42 +660,48 @@ def _spectral_layout(
         )
         return gen.uniform(low=-10.0, high=10.0, size=(n_samples, dim))
     if not method:
-        method = "eigsh" if L.shape[0] < 2000000 else "lobpcg"
+        method = "lobpcg" if L.shape[0] >= 2000000 else "eigsh"
 
+    if verbose:
+        print(ts(), "Computing Eigenvectors...")
+    if compatibility_layout:
+        # umap-learn 0.5.x always drew the LOBPCG starting block before
+        # choosing a solver; keep that draw so the random stream is unchanged.
+        X = _spectral_initial_block(L, k, init, gen, random_state, sqrt_deg)
+    else:
+        X = None
     try:
-        if init == "random":
-            X = gen.normal(size=(L.shape[0], k))
-        elif init == "tsvd":
-            X = TruncatedSVD(
-                n_components=k,
-                random_state=random_state,
-                # algorithm="arpack"
-            ).fit_transform(L)
-        else:
-            raise ValueError(
-                "The init parameter must be either 'random' or 'tsvd': "
-                f"{init} is invalid."
-            )
-        # For such a normalized Laplacian, the first eigenvector is always
-        # proportional to sqrt(degrees). We thus replace the first t-SVD guess
-        # with the exact value.
-        X[:, 0] = sqrt_deg / np.linalg.norm(sqrt_deg)
-
         if method == "eigsh" and n_samples == k:
             # eigsh needs k < n_samples, so solve such small graphs densely
             L_dense = L.toarray() if scipy.sparse.issparse(L) else L
             eigenvalues, eigenvectors = scipy.linalg.eigh(L_dense)
         elif method == "eigsh":
-            eigenvalues, eigenvectors = scipy.sparse.linalg.eigsh(
-                L,
-                k,
-                which="SM",
-                ncv=num_lanczos_vectors,
-                tol=tol or 1e-4,
-                v0=np.ones(L.shape[0]),
-                maxiter=maxiter or graph.shape[0] * 5,
-            )
+            if compatibility_layout:
+                # Compatibility mode uses the original eigsh method
+                # which is not as fast for large graphs.
+                eigenvalues, eigenvectors = scipy.sparse.linalg.eigsh(
+                    L,
+                    k,
+                    which="SM",
+                    ncv=num_lanczos_vectors,
+                    tol=tol or 1e-4,
+                    v0=np.ones(L.shape[0]),
+                    maxiter=maxiter or graph.shape[0] * 5,
+                )
+            else:
+                eigenvalues, eigenvectors = scipy.sparse.linalg.eigsh(
+                    A,
+                    k,
+                    which="LA",
+                    ncv=num_lanczos_vectors,
+                    tol=tol or 1e-4,
+                    v0=np.ones(L.shape[0]),
+                    maxiter=maxiter or graph.shape[0] * 5,
+                )
+                eigenvalues = [1.0 - eigenvalue for eigenvalue in eigenvalues]
         elif method == "lobpcg":
+            if X is None:
+                X = _spectral_initial_block(L, k, init, gen, random_state, sqrt_deg)
             with warnings.catch_warnings():
                 warnings.filterwarnings(
                     category=UserWarning,
@@ -573,6 +719,8 @@ def _spectral_layout(
             raise ValueError("Method should either be None, 'eigsh' or 'lobpcg'")
 
         order = np.argsort(eigenvalues)[1:k]
+        if verbose:
+            print(ts(), "Eigenvectors computed, ordering them...")
         return eigenvectors[:, order]
     except (scipy.sparse.linalg.ArpackError, UserWarning):
         warn(
