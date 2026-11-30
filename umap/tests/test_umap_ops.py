@@ -432,6 +432,33 @@ def test_disconnected_data(num_isolates, metric, force_approximation):
         assert number_of_nan >= num_isolates * model.n_components
 
 
+@pytest.mark.parametrize("force_approximation", [False, True])
+def test_update_respects_disconnection_distance(force_approximation):
+    rng = np.random.default_rng(12)
+    original = rng.normal(scale=0.05, size=(30, 4)).astype(np.float32)
+    new = rng.normal(loc=5, scale=0.05, size=(3, 4)).astype(np.float32)
+    model = UMAP(
+        n_neighbors=10,
+        n_epochs=10,
+        n_jobs=1,
+        random_state=72,
+        init="random",
+        compatibility_layout=True,
+        force_approximation_algorithm=force_approximation,
+        nearest_neighbor_backend="pynndescent",
+        disconnection_distance=1.0,
+    ).fit(original)
+
+    model.update(new)
+
+    boundary = len(original)
+    assert model.graph_.shape == (len(original) + len(new),) * 2
+    assert model.graph_[:boundary, boundary:].nnz == 0
+    assert model.graph_[boundary:, :boundary].nnz == 0
+    assert model.graph_[:boundary, :boundary].nnz > 0
+    assert model.graph_[boundary:, boundary:].nnz > 0
+
+
 def test_disconnection_distance_keeps_sigma_finite():
     """A point whose k-nn list mixes kept and pruned neighbours must keep a finite
     sigma, so that its remaining edges are weighted by the usual kernel rather
