@@ -4501,8 +4501,10 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             )
 
         dists = dists.astype(np.float32, order="C")
-        # Remove any nearest neighbours who's distances are greater than our disconnection_distance
-        indices[dists >= self._disconnection_distance] = -1
+        # Exclude disconnected neighbors from the graph and bandwidth calculation.
+        disconnected = dists >= self._disconnection_distance
+        indices[disconnected] = -1
+        dists[disconnected] = np.inf
         adjusted_local_connectivity = max(0.0, self.local_connectivity - 1.0)
         sigmas, rhos = smooth_knn_dist(
             dists,
