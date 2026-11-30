@@ -4884,6 +4884,16 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
 
         return inv_transformed_points
 
+    def _disconnect_update_neighbors(self, indices, distances):
+        if np.isfinite(self._disconnection_distance):
+            disconnected = distances >= self._disconnection_distance
+            if disconnected.any():
+                # Approximate search indexes can own these arrays.
+                return np.where(disconnected, -1, indices), np.where(
+                    disconnected, np.inf, distances
+                )
+        return indices, distances
+
     def update(self, X, ensure_all_finite=True):
         if self.metric in ("bit_hamming", "bit_jaccard"):
             X = check_array(
@@ -4963,6 +4973,9 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     random_state,
                     verbose=self.verbose,
                 )
+                knn_indices, knn_dists = self._disconnect_update_neighbors(
+                    knn_indices, knn_dists
+                )
                 self.graph_, self._sigmas, self._rhos = fuzzy_simplicial_set(
                     dmat,
                     self._n_neighbors,
@@ -5000,6 +5013,9 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     verbose=self.verbose,
                     compatibility_layout=self._compatibility_layout,
                     nearest_neighbor_backend=self.nearest_neighbor_backend,
+                )
+                self._knn_indices, self._knn_dists = self._disconnect_update_neighbors(
+                    self._knn_indices, self._knn_dists
                 )
 
                 self.graph_, self._sigmas, self._rhos = fuzzy_simplicial_set(
@@ -5066,6 +5082,9 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 self._knn_indices,
                 self._knn_dists,
             ) = self._knn_search_index.neighbor_graph
+            self._knn_indices, self._knn_dists = self._disconnect_update_neighbors(
+                self._knn_indices, self._knn_dists
+            )
 
             nn_metric = self._nn_metric()
 
