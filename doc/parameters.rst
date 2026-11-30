@@ -88,10 +88,36 @@ major ones:
 -  ``n_components``
 -  ``metric``
 
+.. raw:: html
+
+   <link rel="stylesheet" href="_static/parameter_explorer/parameter_explorer.css">
+   <script type="importmap">
+     {
+       "imports": {
+         "embedding-atlas/": "https://cdn.jsdelivr.net/npm/embedding-atlas@0.26.0/dist/",
+         "@uwdata/mosaic-core": "https://cdn.jsdelivr.net/npm/@uwdata/mosaic-core@0.33.0/+esm",
+         "@uwdata/mosaic-sql": "https://cdn.jsdelivr.net/npm/@uwdata/mosaic-sql@0.33.0/+esm"
+       }
+     }
+   </script>
+   <script type="module" src="_static/parameter_explorer/parameter_explorer.js"></script>
+
 Each of these parameters has a distinct effect, and we will look at each
 in turn. To make exploration simpler we will first write a short utility
 function that can fit the data with UMAP given a set of parameter
 choices, and plot the result.
+
+.. only:: html
+
+    .. container:: umap-parameter-explorer-note
+
+        The :ref:`n_neighbors <parameters-n-neighbors>` and
+        :ref:`min_dist <parameters-min-dist>` sections include interactive
+        figures: move a slider, or click a parameter value in the text, to
+        change the parameter. UMAP runs in your browser on the same data, with
+        the WebAssembly port from
+        `Embedding Atlas <https://apple.github.io/embedding-atlas/>`_, so the
+        layouts can differ slightly from the static figures.
 
 .. code:: python3
 
@@ -114,6 +140,8 @@ choices, and plot the result.
             ax = fig.add_subplot(111, projection='3d')
             ax.scatter(u[:,0], u[:,1], u[:,2], c=data, s=100)
         plt.title(title, fontsize=18)
+
+.. _parameters-n-neighbors:
 
 ``n_neighbors``
 ~~~~~~~~~~~~~~~
@@ -138,33 +166,37 @@ for UMAP (as used above) is 15, but we will look at values ranging from
     for n in (2, 5, 10, 20, 50, 100, 200):
         draw_umap(n_neighbors=n, title='n_neighbors = {}'.format(n))
 
+.. only:: html
 
+    .. container:: umap-parameter-explorer-note
+
+        The interactive figure below makes the same comparison as the code
+        above.
+
+.. raw:: html
+
+   <div class="umap-parameter-explorer" data-parameter="n_neighbors" data-values="2,5,10,15,20,50,100,200"></div>
+
+   <details class="umap-parameter-explorer-static" open>
+   <summary>Show static renderings</summary>
 
 .. image:: images/parameters_13_1.png
 
-
-
 .. image:: images/parameters_13_2.png
-
-
 
 .. image:: images/parameters_13_3.png
 
-
-
 .. image:: images/parameters_13_4.png
-
-
 
 .. image:: images/parameters_13_5.png
 
-
-
 .. image:: images/parameters_13_6.png
 
-
-
 .. image:: images/parameters_13_7.png
+
+.. raw:: html
+
+   </details>
 
 
 With a value of ``n_neighbors=2`` we see that UMAP merely glues together
@@ -191,6 +223,8 @@ necessarily immediately near their closest color match).
 This effect well exemplifies the local/global tradeoff provided by
 ``n_neighbors``.
 
+.. _parameters-min-dist:
+
 ``min_dist``
 ~~~~~~~~~~~~
 
@@ -212,33 +246,41 @@ at a range of values from 0.0 through to 0.99.
     for d in (0.0, 0.1, 0.25, 0.5, 0.8, 0.99):
         draw_umap(min_dist=d, title='min_dist = {}'.format(d))
 
+.. only:: html
+
+    .. container:: umap-parameter-explorer-note
+
+        The interactive figure below makes the same comparison as the code
+        above.
+
+.. raw:: html
+
+   <div class="umap-parameter-explorer" data-parameter="min_dist" data-min="0" data-max="0.99" data-step="0.01"></div>
+
+   <details class="umap-parameter-explorer-static" open>
+   <summary>Show static renderings</summary>
 
 .. image:: images/parameters_16_1.png
 
-
-
 .. image:: images/parameters_16_2.png
-
-
 
 .. image:: images/parameters_16_3.png
 
-
-
 .. image:: images/parameters_16_4.png
-
-
 
 .. image:: images/parameters_16_5.png
 
-
-
 .. image:: images/parameters_16_6.png
+
+.. raw:: html
+
+   </details>
 
 
 Here we see that with ``min_dist=0.0`` UMAP manages to find small
 connected components, clumps and strings in the data, and emphasises
 these features in the resulting embedding. As ``min_dist`` is increased
+(for example ``min_dist=0.25``, ``min_dist=0.5``, or ``min_dist=0.99``)
 these structures are pushed apart into softer more general features,
 providing a better overarching view of the data at the loss of the more
 detailed topological structure.
@@ -266,7 +308,6 @@ points.
 
     draw_umap(n_components=1, title='n_components = 1')
 
-
 .. image:: images/parameters_19_1.png
 
 
@@ -276,7 +317,6 @@ of ``matplotlib``'s basic 3-dimensional plotting.
 .. code:: python3
 
     draw_umap(n_components=3, title='n_components = 3')
-
 
 .. parsed-literal::
 
@@ -294,7 +334,7 @@ topological structure of the data.
 
 As mentioned, there is really no requirement to stop at ``n_components=3``. If you are interested in (density based) clustering, or other
 machine learning techniques, it can be beneficial to pick a larger
-embedding dimension (say 10, or 50) closer to the the dimension of the
+embedding dimension (say 10, or 50) closer to the dimension of the
 underlying manifold on which your data lies.
 
 ``metric``
@@ -307,22 +347,27 @@ of metrics, including:
 
 **Minkowski style metrics**
 
-- euclidean
-- manhattan
-- chebyshev
+- euclidean (alias ``l2``)
+- manhattan (aliases ``l1``, ``taxicab``)
+- chebyshev (aliases ``linfinity``, ``linfty``, ``linf``)
 - minkowski
 
-**Miscellaneous spatial metrics**
+**Miscellaneous spatial and distributional metrics**
 
 - canberra
 - braycurtis
 - haversine
+- poincare
+- hellinger
+- softmax_hellinger
+- ll_dirichlet
+- symmetric_kl
 
 **Normalized spatial metrics**
 
 - mahalanobis
-- wminkowski
-- seuclidean
+- wminkowski (alias ``weighted_minkowski``)
+- seuclidean (alias ``standardised_euclidean``)
 
 **Angular and correlation metrics**
 
@@ -334,12 +379,42 @@ of metrics, including:
 - hamming
 - jaccard
 - dice
+- matching
 - russellrao
 - kulsinski
 - rogerstanimoto
 - sokalmichener
 - sokalsneath
 - yule
+
+**PyNNDescent metrics**
+
+UMAP also accepts any metric defined in
+``pynndescent.distances.named_distances``, including ``sqeuclidean``,
+``jensen_shannon``, ``spearmanr``, ``direct_cosine``, ``dot``,
+``inner_product``, ``true_angular``, ``tsss``, ``bit_hamming``,
+``bit_jaccard``, ``wasserstein``, ``wasserstein_1d``, ``kantorovich``,
+``kantorovich_1d``, ``circular_wasserstein``, ``circular_kantorovich``, and
+``sinkhorn``.
+
+**Metrics taking ``metric_kwds``**
+
+Most built-in metrics take no extra arguments. Metrics that accept parameters
+via ``metric_kwds`` are:
+
+- ``minkowski``: ``p`` (float, default ``2``)
+- ``wminkowski`` / ``weighted_minkowski``: ``w`` (1D weight array of length ``n_features``), ``p`` (float, default ``2``)
+- ``seuclidean`` / ``standardised_euclidean``: ``sigma`` (1D per-feature variance array of length ``n_features``)
+- ``mahalanobis``: ``vinv`` (2D inverse covariance matrix of shape ``(n_features, n_features)``)
+- ``symmetric_kl``: ``z`` (float smoothing constant, default ``1e-11``; exact pairwise path with ``n_samples < 4096`` and ``force_approximation_algorithm=False`` only)
+- ``wasserstein`` / ``kantorovich``: ``cost`` (2D cost matrix), ``max_iter`` (int, default ``100000``)
+- ``sinkhorn``: ``cost`` (2D cost matrix), ``regularization`` (float, default ``1.0``)
+- ``wasserstein_1d`` / ``kantorovich_1d`` / ``circular_wasserstein`` / ``circular_kantorovich``: ``p`` (float, default ``1``)
+
+Keep ``metric_kwds`` dictionary keys in the parameter order listed above
+because approximate nearest-neighbor search, special-metric fallbacks, and
+``inverse_transform`` pass ``metric_kwds`` values positionally, for example
+``UMAP(metric="wminkowski", metric_kwds={"w": weights, "p": 3})``.
 
 **Precomputed**
 
@@ -374,6 +449,9 @@ To get more adventurous it will be useful to have some colorspace
 conversion -- to keep things simple we'll just use HSL formulas to
 extract the hue, saturation, and lightness from an (R,G,B) tuple.
 
+Grayscale colors have zero saturation and no defined hue; here we assign
+them a hue of zero.
+
 .. code:: python3
 
     @numba.njit()
@@ -381,7 +459,9 @@ extract the hue, saturation, and lightness from an (R,G,B) tuple.
         cmax = max(r, g, b)
         cmin = min(r, g, b)
         delta = cmax - cmin
-        if cmax == r:
+        if delta == 0:
+            return 0
+        elif cmax == r:
             return ((g - b) / delta) % 6
         elif cmax == g:
             return ((b - r) / delta) + 2
@@ -400,7 +480,7 @@ extract the hue, saturation, and lightness from an (R,G,B) tuple.
         cmin = min(r, g, b)
         chroma = cmax - cmin
         light = lightness(r, g, b)
-        if light == 1:
+        if chroma == 0:
             return 0
         else:
             return chroma / (1 - abs(2*light - 1))
@@ -477,3 +557,34 @@ the HSL metric fattens out the circle according to the saturation and
 lightness. This provides a reasonable demonstration of the power and
 flexibility of UMAP in understanding the underlying topology of data,
 and finding a suitable low dimensional representation of that topology.
+
+Initialization and optimization
+-------------------------------
+
+So far we have concentrated on parameters that determine the fuzzy graph
+UMAP constructs. There is also the question of how that graph is turned into
+an embedding. The ``init`` parameter controls the initial coordinates, while
+``optimizer`` controls how those coordinates are improved.
+
+The default, ``init="auto"``, selects ``"spectral"`` while the compatibility
+layout is in use (the 0.6 default) and ``"recursive"`` when
+``compatibility_layout=False``. Other choices are ``"spectral"``,
+``"tswspectral"``, ``"pca"``, ``"random"``, ``"recursive"``, or an array of
+initial coordinates.
+
+The new ``init="recursive"`` option works by repeatedly coarsening the fuzzy
+graph, laying out the smaller graph, and then expanding the result back to the
+original data. ``recursive_coarsening_ratio`` controls the amount of reduction
+at each stage and can be set to ``2``, ``3``, or ``4``. The default value of
+``4`` is fastest; smaller values spend more time constructing the initial
+layout.
+
+UMAP also provides new Adam and momentum layout optimizers. Unlike the
+original compatibility optimizer, both can retain parallel layout
+optimization when ``random_state`` is fixed. There are a number of more
+specialized options for controlling their negative sample selection as well.
+Since these choices concern a different stage of the algorithm, they are
+covered in the separate :doc:`optimizers` tutorial, along with the more
+specialized initialization controls (``coarse_layout_weights``,
+``coarsen_on_layout_weights``, ``init_rescale``, ``init_scale_factor`` and
+``recursive_init_kwds``).
