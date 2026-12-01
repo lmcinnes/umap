@@ -3047,7 +3047,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 )
             self.n_epochs_list = list(self.n_epochs)
         elif self.n_epochs is not None and (
-            self.n_epochs < 0 or not isinstance(self.n_epochs, int)
+            self.n_epochs < 0 or not isinstance(self.n_epochs, (int, np.integer))
         ):
             raise ValueError(
                 "n_epochs must be a nonnegative integer "
