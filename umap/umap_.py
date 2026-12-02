@@ -4995,7 +4995,12 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 knn_indices, knn_dists = self._disconnect_update_neighbors(
                     knn_indices, knn_dists
                 )
-                self.graph_, self._sigmas, self._rhos = fuzzy_simplicial_set(
+                (
+                    self.graph_,
+                    self._sigmas,
+                    self._rhos,
+                    self.graph_dists_,
+                ) = fuzzy_simplicial_set(
                     dmat,
                     self._n_neighbors,
                     random_state,
@@ -5008,6 +5013,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     self.local_connectivity,
                     True,
                     self.verbose,
+                    self.densmap or self.output_dens,
                     compatibility_layout=self._compatibility_layout,
                 )
             else:
@@ -5037,7 +5043,12 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     self._knn_indices, self._knn_dists
                 )
 
-                self.graph_, self._sigmas, self._rhos = fuzzy_simplicial_set(
+                (
+                    self.graph_,
+                    self._sigmas,
+                    self._rhos,
+                    self.graph_dists_,
+                ) = fuzzy_simplicial_set(
                     self._raw_data,
                     self.n_neighbors,
                     random_state,
@@ -5050,9 +5061,13 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     self.local_connectivity,
                     True,
                     self.verbose,
+                    self.densmap or self.output_dens,
                     compatibility_layout=self._compatibility_layout,
                 )
                 knn_indices = self._knn_indices
+
+            if self.densmap or self.output_dens:
+                self._densmap_kwds["graph_dists"] = self.graph_dists_
 
             init = np.zeros(
                 (self._raw_data.shape[0], self.n_components), dtype=np.float32
@@ -5107,7 +5122,12 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
 
             nn_metric = self._nn_metric()
 
-            self.graph_, self._sigmas, self._rhos = fuzzy_simplicial_set(
+            (
+                self.graph_,
+                self._sigmas,
+                self._rhos,
+                self.graph_dists_,
+            ) = fuzzy_simplicial_set(
                 self._raw_data,
                 self.n_neighbors,
                 random_state,
@@ -5120,8 +5140,12 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 self.local_connectivity,
                 True,
                 self.verbose,
+                self.densmap or self.output_dens,
                 compatibility_layout=self._compatibility_layout,
             )
+
+            if self.densmap or self.output_dens:
+                self._densmap_kwds["graph_dists"] = self.graph_dists_
 
             init = np.zeros(
                 (self._raw_data.shape[0], self.n_components), dtype=np.float32
