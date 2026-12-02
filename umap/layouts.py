@@ -336,11 +336,12 @@ def _optimize_layout_euclidean_single_epoch(
             )
 
 
-@numba.njit(cache=True)
+@numba.njit(parallel=True, cache=True)
 def _make_repulsion_table(a, b, gamma, scale, bits=7):
     bins = 1 << bits
     table = np.empty(60 * (bins + 1), np.float64)
-    for exponent in range(87, 147):
+    # Rows are independent; rebuilt whenever the negative scale adapts.
+    for exponent in numba.prange(87, 147):
         power = 2.0 ** (exponent - 127)
         for k in range(bins + 1):
             t = power * (1.0 + k / bins)
@@ -2022,6 +2023,30 @@ def _parallel_bucket_projection_order(
     return order, ranks, largest
 
 
+@numba.njit(cache=True)
+def _project(embedding, direction):
+    """Float64 projection of each row onto ``direction``."""
+    result = np.empty(embedding.shape[0], dtype=np.float64)
+    for i in range(embedding.shape[0]):
+        value = 0.0
+        for d in range(embedding.shape[1]):
+            value += np.float64(embedding[i, d]) * direction[d]
+        result[i] = value
+    return result
+
+
+@numba.njit(parallel=True, cache=True)
+def _project_parallel(embedding, direction):
+    """``_project`` in parallel (identical values), for large embeddings."""
+    result = np.empty(embedding.shape[0], dtype=np.float64)
+    for i in numba.prange(embedding.shape[0]):
+        value = 0.0
+        for d in range(embedding.shape[1]):
+            value += np.float64(embedding[i, d]) * direction[d]
+        result[i] = value
+    return result
+
+
 def _projection_order_and_source_ranks(head_embedding, tail_embedding, random_state):
     """Order references by a random projection and locate every source rank.
 
@@ -2039,15 +2064,18 @@ def _projection_order_and_source_ranks(head_embedding, tail_embedding, random_st
     projection_direction = random_state.randn(dim)
     projection_direction /= np.linalg.norm(projection_direction)
     symmetric = head_embedding.shape[0] == tail_embedding.shape[0]
-    # Idle OpenBLAS threads keep spinning after a threaded dot and slow numba.
-    with _single_threaded_blas():
-        tail_projection = np.dot(tail_embedding, projection_direction)
-        if symmetric:
-            head_projection = tail_projection[:0]
-        else:
-            head_projection = np.dot(head_embedding, projection_direction)
+    # A numba projection rather than np.dot: a threaded BLAS dot leaves idle
+    # OpenBLAS threads spinning, and limiting BLAS threads every epoch costs
+    # more than the projection itself.
     n_threads = numba.get_num_threads()
-    if tail_projection.shape[0] >= PARALLEL_PROJECTION_SORT_MIN_SIZE and n_threads > 1:
+    parallel = tail_embedding.shape[0] >= PARALLEL_PROJECTION_SORT_MIN_SIZE and n_threads > 1
+    project = _project_parallel if parallel else _project
+    tail_projection = project(tail_embedding, projection_direction)
+    if symmetric:
+        head_projection = tail_projection[:0]
+    else:
+        head_projection = project(head_embedding, projection_direction)
+    if parallel:
         to_node_order, source_ranks, largest_bucket = _parallel_bucket_projection_order(
             tail_projection, head_projection, symmetric, n_threads,
             _PROJECTION_FINE_PER_COARSE_SHIFT,
@@ -3823,6 +3851,448 @@ def optimize_layout_euclidean(
         embedding_list.append(head_embedding.copy())
 
     return head_embedding if epochs_list is None else embedding_list
+
+
+@numba.njit(cache=True)
+def _fused_projection_order(
+    embedding, direction, to_node_order, source_ranks, n_threads
+):
+    """In-place form of _projection_order_and_source_ranks for a symmetric fit
+    with a precomputed direction. ``n_threads`` is passed in because calling
+    numba.get_num_threads() in jitted code prevents caching."""
+    if embedding.shape[0] >= PARALLEL_PROJECTION_SORT_MIN_SIZE and n_threads > 1:
+        projection = _project_parallel(embedding, direction)
+        order, ranks, largest_bucket = _parallel_bucket_projection_order(
+            projection, projection[:0], True, n_threads,
+            _PROJECTION_FINE_PER_COARSE_SHIFT,
+        )
+    else:
+        projection = _project(embedding, direction)
+        order, ranks, largest_bucket = _bucket_projection_order(
+            projection, projection[:0], True
+        )
+    if largest_bucket > PROJECTION_MAX_BUCKET:
+        all_distinct = False
+        if projection.shape[0] >= PARALLEL_ARGSORT_MIN_SIZE and n_threads > 1:
+            order, all_distinct = _parallel_argsort_if_distinct(projection, n_threads)
+        if not all_distinct:
+            order = np.argsort(projection).astype(np.int32)
+        for i in range(order.shape[0]):
+            ranks[order[i]] = i
+    to_node_order[:] = order
+    source_ranks[:] = ranks
+
+
+@numba.njit(cache=True)
+def _fused_negative_force_ratio(
+    embedding,
+    to_node_order,
+    source_ranks,
+    local_offsets,
+    global_ranks,
+    selection_range,
+    a,
+    b,
+    gamma,
+):
+    """Numba form of _sample_negative_force_ratio (without graph-neighbour
+    exclusion) for precomputed random ranks."""
+    n_vertices = embedding.shape[0]
+    n_sources, n_negatives = global_ranks.shape
+    dim = embedding.shape[1]
+    coefficient_base = 2.0 * gamma * b
+    log_ratios = np.empty(n_sources, dtype=np.float64)
+    n_valid = 0
+    resultant = np.zeros(dim, dtype=np.float64)
+    for s in range(n_sources):
+        source = to_node_order[source_ranks[s]]
+        start = min(
+            max(source_ranks[s] - selection_range // 2, 0),
+            n_vertices - selection_range,
+        )
+        norms = np.zeros(2, dtype=np.float64)
+        for kind in range(2):
+            resultant[:] = 0.0
+            for p in range(n_negatives):
+                if kind == 0:
+                    candidate = to_node_order[global_ranks[s, p]]
+                else:
+                    candidate = to_node_order[start + local_offsets[s, p]]
+                distance_squared = np.float32(0.0)
+                for d in range(dim):
+                    delta = embedding[source, d] - embedding[candidate, d]
+                    distance_squared += delta * delta
+                coefficient = coefficient_base / (
+                    np.float64(np.float32(0.001) + distance_squared)
+                    * (a * np.float64(distance_squared) ** b + 1.0)
+                )
+                gradient_norm = coefficient * np.float64(np.sqrt(distance_squared))
+                clipping = 1.0
+                if gradient_norm > 0.0:
+                    clipping = gamma * np.tanh(gradient_norm / gamma) / gradient_norm
+                for d in range(dim):
+                    delta = embedding[source, d] - embedding[candidate, d]
+                    resultant[d] += coefficient * np.float64(delta) * clipping
+            norm = 0.0
+            for d in range(dim):
+                norm += resultant[d] * resultant[d]
+            norms[kind] = np.sqrt(norm)
+        if norms[0] > 0.0 and norms[1] > 0.0:
+            log_ratios[n_valid] = np.log(norms[0]) - np.log(norms[1])
+            n_valid += 1
+    if n_valid == 0:
+        return 1.0
+    log_ratios = log_ratios[:n_valid]
+    lower = np.quantile(log_ratios, 0.1)
+    upper = np.quantile(log_ratios, 0.9)
+    total = 0.0
+    for i in range(n_valid):
+        total += min(max(log_ratios[i], lower), upper)
+    return np.exp(total / n_valid)
+
+
+@numba.njit(parallel=True, cache=True)
+def _coarse_edge_schedules(epochs_per_sample, negative_sample_rate):
+    """Per-edge sampling schedules of optimize_layout_euclidean's Adam path,
+    built in one parallel pass (first touch of the new arrays is spread over
+    threads)."""
+    n_edges = epochs_per_sample.shape[0]
+    epochs_per_negative_sample = np.empty(n_edges, dtype=np.float64)
+    epoch_of_next_negative_sample = np.empty(n_edges, dtype=np.float64)
+    epoch_of_next_sample = np.empty(n_edges, dtype=np.float64)
+    for i in numba.prange(n_edges):
+        value = epochs_per_sample[i] / negative_sample_rate * 1.5
+        epochs_per_negative_sample[i] = value
+        epoch_of_next_negative_sample[i] = value
+        epoch_of_next_sample[i] = epochs_per_sample[i]
+    return (
+        epochs_per_negative_sample,
+        epoch_of_next_negative_sample,
+        epoch_of_next_sample,
+    )
+
+
+@numba.njit(cache=True)
+def _fused_coarse_adam(
+    head_embedding,
+    csr_indptr,
+    csr_indices,
+    csr_data,
+    n_vertices,
+    epochs_per_sample,
+    negative_sample_rate,
+    a,
+    b,
+    gamma,
+    alpha_schedule,
+    beta1,
+    beta2,
+    node_orders,
+    initial_direction,
+    directions,
+    negative_selection_range,
+    negative_sample_scale,
+    adaptation_epochs,
+    adaptation_sources,
+    adaptation_local,
+    adaptation_global,
+    negative_hash_key,
+    n_workers,
+):
+    """Every epoch of a symmetric hard-negative Adam layout in one call.
+
+    Equivalent to the Adam branch of optimize_layout_euclidean for that
+    configuration, with its random draws (``node_orders`` for the small
+    kernel, projection ``directions``, adaptation ranks) precomputed in the
+    same order. Keeping the epoch loop in numba avoids per-epoch Python work
+    between parallel regions. Small graphs (the small kernel) keep stateful
+    edge schedules; larger ones run the radial-table kernel on firing rates,
+    a projection-ordered window copy and both radial tables, as
+    optimize_layout_euclidean does.
+    """
+    n_epochs = alpha_schedule.shape[0]
+    n_nodes = head_embedding.shape[0]
+    dim = head_embedding.shape[1]
+    small = n_nodes <= 1024
+    if small:
+        (
+            epochs_per_negative_sample,
+            epoch_of_next_negative_sample,
+            epoch_of_next_sample,
+        ) = _coarse_edge_schedules(epochs_per_sample, negative_sample_rate)
+        firing_rates = np.zeros(0, dtype=np.uint32)
+    else:
+        epochs_per_negative_sample = np.zeros(0, dtype=np.float64)
+        epoch_of_next_negative_sample = np.zeros(0, dtype=np.float64)
+        epoch_of_next_sample = np.zeros(0, dtype=np.float64)
+        firing_rates = np.empty(epochs_per_sample.shape[0], dtype=np.uint32)
+        _fill_firing_rates(epochs_per_sample, firing_rates)
+    attraction_table = np.zeros(0, dtype=np.float32)
+    window_positions = np.zeros((0, dim), dtype=np.float32)
+    if not small:
+        attraction_table = _make_attraction_table(a, b)
+        window_positions = np.empty_like(head_embedding)
+    updates = np.zeros((n_nodes, dim), dtype=np.float32)
+    adam_m = np.zeros((n_nodes, dim), dtype=np.float32)
+    adam_v = np.zeros((n_nodes, dim), dtype=np.float32)
+    to_node_order = np.arange(n_nodes).astype(np.int32)
+    source_ranks = np.arange(n_nodes).astype(np.int32)
+    if not small:
+        _fused_projection_order(
+            head_embedding, initial_direction, to_node_order, source_ranks, n_workers
+        )
+
+    scale_prior = negative_sample_scale
+    force_ratio_anchor = -1.0
+    table_scale = -1.0
+    radial_table = np.zeros(0, dtype=np.float64)
+    next_adaptation = 0
+    for n in range(n_epochs):
+        if (
+            next_adaptation < adaptation_epochs.shape[0]
+            and adaptation_epochs[next_adaptation] == n
+        ):
+            force_ratio = _fused_negative_force_ratio(
+                head_embedding,
+                to_node_order,
+                adaptation_sources[next_adaptation],
+                adaptation_local[next_adaptation],
+                adaptation_global[next_adaptation],
+                negative_selection_range,
+                a,
+                b,
+                gamma,
+            )
+            next_adaptation += 1
+            if force_ratio_anchor < 0.0:
+                force_ratio_anchor = negative_sample_scale / force_ratio
+            else:
+                raw_scale = min(
+                    max(force_ratio_anchor * force_ratio, 0.5 * scale_prior),
+                    2.0 * scale_prior,
+                )
+                log_change = min(
+                    max(np.log(raw_scale / negative_sample_scale), np.log(0.9)),
+                    np.log(1.1),
+                )
+                negative_sample_scale *= np.exp(0.1 * log_change)
+
+        if small:
+            optimize_small_layout_euclidean_single_epoch_adam(
+                head_embedding,
+                head_embedding,
+                csr_indptr,
+                csr_indices,
+                csr_data,
+                n_vertices,
+                epochs_per_sample,
+                a,
+                b,
+                gamma,
+                dim,
+                alpha_schedule[n],
+                epochs_per_negative_sample,
+                epoch_of_next_negative_sample,
+                epoch_of_next_sample,
+                n,
+                updates,
+                adam_m,
+                adam_v,
+                beta1,
+                beta2,
+                node_orders[n],
+                to_node_order,
+                False,
+            )
+        else:
+            if negative_sample_scale != table_scale:
+                radial_table = _make_repulsion_table(
+                    a, b, gamma, negative_sample_scale, 9
+                )
+                table_scale = negative_sample_scale
+            _gather_rows(head_embedding, to_node_order, window_positions)
+            _radial_table_adam_epoch(
+                head_embedding,
+                head_embedding,
+                csr_indptr,
+                csr_indices,
+                firing_rates,
+                n_vertices,
+                a,
+                b,
+                gamma,
+                dim,
+                alpha_schedule[n],
+                negative_sample_rate / 1.5,
+                n,
+                updates,
+                adam_m,
+                adam_v,
+                beta1,
+                beta2,
+                to_node_order,
+                source_ranks,
+                negative_selection_range,
+                negative_sample_scale,
+                False,
+                radial_table,
+                attraction_table,
+                n_workers,
+                negative_hash_key,
+                window_positions,
+            )
+        updates[:] = 0.0
+        _fused_projection_order(
+            head_embedding, directions[n], to_node_order, source_ranks, n_workers
+        )
+    return head_embedding
+
+
+def optimize_layout_euclidean_coarse(
+    head_embedding,
+    csr_indptr,
+    csr_indices,
+    csr_data,
+    n_epochs,
+    n_vertices,
+    epochs_per_sample,
+    a,
+    b,
+    gamma,
+    initial_alpha,
+    negative_sample_rate,
+    random_state,
+    good_initialization,
+    negative_selection_range,
+    negative_sample_scale_adaptation_samples=128,
+):
+    """Adam layout of a symmetric graph with hard-negative windows, as
+    optimize_layout_euclidean(optimizer="adam", head == tail) computes it, but
+    with the epoch loop in numba and no progress bar.
+
+    Used for recursive initialization's coarse layouts, which run many short
+    epochs. Falls back to optimize_layout_euclidean for configurations the
+    fused loop does not cover (full-range negatives, radial table ineligible).
+    """
+    dim = head_embedding.shape[1]
+    n_nodes = head_embedding.shape[0]
+    small = n_nodes <= 1024
+    scale = pow(min(negative_selection_range, n_vertices) / n_vertices, 0.75)
+    if negative_sample_scale_adaptation_samples <= 0:
+        # Without adaptation the kernels use the plain range correction.
+        scale = min(n_vertices, max(200, negative_selection_range)) / n_vertices
+    gamma32 = np.float32(gamma)
+    if negative_selection_range >= n_vertices or (
+        not small
+        and _repulsion_table_key(a, b, gamma32, scale, negative_selection_range, n_vertices)
+        is None
+    ):
+        return optimize_layout_euclidean(
+            head_embedding,
+            head_embedding,
+            None,
+            None,
+            n_epochs,
+            n_vertices,
+            epochs_per_sample,
+            a,
+            b,
+            None,
+            gamma,
+            initial_alpha,
+            negative_sample_rate,
+            csr_indptr=csr_indptr,
+            csr_indices=csr_indices,
+            csr_data=csr_data,
+            random_state=random_state,
+            optimizer="adam",
+            good_initialization=good_initialization,
+            negative_selection_range=negative_selection_range,
+            negative_sample_scale_adaptation_samples=(
+                negative_sample_scale_adaptation_samples
+            ),
+        )
+
+    alpha_schedule = _create_alpha_schedule(
+        "adam", n_epochs, initial_alpha, good_initialization
+    ).astype(np.float64)
+
+    # Draw from random_state in the order optimize_layout_euclidean does, so
+    # the caller's random stream continues identically.
+    initial_direction = np.zeros(dim)
+    if not small:
+        initial_direction = random_state.randn(dim)
+        initial_direction /= np.linalg.norm(initial_direction)
+    negative_hash_key = random_state.randint(np.iinfo(np.int64).max, dtype=np.int64)
+    if small:
+        # The small kernel's node order is shuffled between projections.
+        node_order = np.arange(n_nodes, dtype=np.int32)
+        node_orders = np.empty((n_epochs, n_nodes), dtype=np.int32)
+        directions = np.empty((n_epochs, dim))
+        for n in range(n_epochs):
+            node_orders[n] = node_order
+            random_state.shuffle(node_order)
+            directions[n] = random_state.randn(dim)
+    else:
+        # One batched draw gives the same values as one draw per epoch.
+        node_orders = np.empty((0, n_nodes), dtype=np.int32)
+        directions = random_state.randn(n_epochs * dim).reshape(n_epochs, dim)
+    # vecdot rounds like the per-vector np.linalg.norm of the epoch loop.
+    directions /= np.sqrt(np.vecdot(directions, directions))[:, None]
+
+    # The small kernel ignores the negative scale, so only large layouts adapt.
+    n_sources = min(negative_sample_scale_adaptation_samples, n_vertices)
+    adaptation_epochs = np.array(
+        [
+            n
+            for n in range(10, n_epochs // 2 + 1, 10)
+            if n_sources > 0 and not small
+        ],
+        dtype=np.int64,
+    )
+    n_adapt = adaptation_epochs.shape[0]
+    adaptation_sources = np.zeros((n_adapt, max(n_sources, 0)), dtype=np.int64)
+    adaptation_local = np.zeros((n_adapt, max(n_sources, 0), 5), dtype=np.int64)
+    adaptation_global = np.zeros((n_adapt, max(n_sources, 0), 5), dtype=np.int64)
+    if n_adapt > 0:
+        adaptation_random_state = np.random.RandomState(42)
+    for k in range(n_adapt):
+        adaptation_sources[k] = adaptation_random_state.randint(
+            0, n_vertices, size=n_sources
+        )
+        adaptation_local[k] = adaptation_random_state.randint(
+            0, negative_selection_range, size=(n_sources, 5)
+        )
+        adaptation_global[k] = adaptation_random_state.randint(
+            0, n_vertices, size=(n_sources, 5)
+        )
+
+    return _fused_coarse_adam(
+        head_embedding,
+        csr_indptr.astype(np.int32, copy=False),
+        csr_indices.astype(np.int32, copy=False),
+        csr_data.astype(np.float32, copy=False),
+        int(n_vertices),
+        epochs_per_sample.astype(np.float64, copy=False),
+        float(negative_sample_rate),
+        float(a),
+        float(b),
+        float(gamma32),
+        alpha_schedule,
+        float(np.float32(0.9)),
+        float(np.float32(0.99)),
+        node_orders,
+        initial_direction,
+        directions,
+        int(negative_selection_range),
+        float(scale),
+        adaptation_epochs,
+        adaptation_sources,
+        adaptation_local,
+        adaptation_global,
+        int(negative_hash_key),
+        numba.get_num_threads(),
+    )
 
 
 def _optimize_layout_generic_single_epoch(

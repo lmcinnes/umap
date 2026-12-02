@@ -398,3 +398,39 @@ def test_aligned_kernel_is_compiled_once():
 
     assert _get_aligned_epoch_fn(True) is _get_aligned_epoch_fn(True)
     assert _get_aligned_epoch_fn(False) is not _get_aligned_epoch_fn(True)
+
+
+@pytest.mark.parametrize("n_points", [600, 1500])
+@pytest.mark.parametrize("adaptation_samples", [0, 128])
+def test_fused_coarse_layout_matches_epoch_loop(n_points, adaptation_samples):
+    from umap.layouts import optimize_layout_euclidean, optimize_layout_euclidean_coarse
+    from umap.umap_ import fuzzy_simplicial_set, make_epochs_per_sample
+
+    data, _ = make_blobs(n_samples=n_points, centers=5, random_state=0)
+    graph = fuzzy_simplicial_set(data, 10, 0, "euclidean")[0].tocsr()
+    graph.sort_indices()
+    init = np.random.RandomState(1).normal(size=(n_points, 2)).astype(np.float32)
+    epochs = 60
+    epochs_per_sample = make_epochs_per_sample(graph.data, epochs)
+    common = (epochs, n_points, epochs_per_sample, 1.2, 0.95)
+    selection_range = n_points // 2
+
+    expected_state = np.random.RandomState(2)
+    expected_embedding = init.copy()
+    expected = optimize_layout_euclidean(
+        expected_embedding, expected_embedding, None, None, *common, None,
+        4.0, 0.5, 1,
+        csr_indptr=graph.indptr, csr_indices=graph.indices,
+        csr_data=graph.data, random_state=expected_state, optimizer="adam",
+        good_initialization=True, negative_selection_range=selection_range,
+        negative_sample_scale_adaptation_samples=adaptation_samples,
+    )
+    fused_state = np.random.RandomState(2)
+    fused = optimize_layout_euclidean_coarse(
+        init.copy(), graph.indptr, graph.indices, graph.data, *common, 4.0,
+        0.5, 1, fused_state, True, selection_range, adaptation_samples,
+    )
+
+    np.testing.assert_array_equal(fused, expected)
+    # The caller's random stream continues as it would after the epoch loop.
+    assert fused_state.randint(2**31) == expected_state.randint(2**31)

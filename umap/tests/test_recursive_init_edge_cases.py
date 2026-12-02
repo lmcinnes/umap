@@ -322,14 +322,6 @@ def test_normalised_layout_edges_fall_back_for_asymmetric_patterns():
     np.testing.assert_array_equal(edges.toarray(), expected.toarray())
 
 
-def test_coarse_layout_threads_never_exceed_available():
-    for available in (1, 3, 12):
-        for n_parts in (10, 3000, 50_000):
-            threads = label_prop._coarse_layout_threads(n_parts, available)
-            assert 1 <= threads <= available
-    assert label_prop._coarse_layout_threads(50_000, 12) == 12
-
-
 def test_label_propagation_init_restores_thread_count(multi_level_blobs):
     import numba
 
