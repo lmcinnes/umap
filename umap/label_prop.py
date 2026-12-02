@@ -11,11 +11,12 @@ stability. :func:`recursive_init` is the entry point used by
 
 import numpy as np
 import numba
+from scipy.linalg import qr as scipy_qr, svd as scipy_svd
 from scipy.sparse import csr_matrix, issparse
 from sklearn.preprocessing import normalize
-from sklearn.utils.extmath import randomized_svd
+from sklearn.utils.extmath import randomized_svd, svd_flip
 
-from umap.layouts import optimize_layout_euclidean
+from umap.layouts import _single_threaded_blas, optimize_layout_euclidean_coarse
 from umap.utils import (
     FASTMATH_FLAGS,
     make_epochs_per_sample,
@@ -294,6 +295,128 @@ def _resolve_depth_schedule(value, depth):
     return value
 
 
+# The dense PCA anchor works on the sampled rows of the data in place, centring
+# implicitly, so no gathered or float64 copy of the sample is materialised.
+_ANCHOR_CHUNKS = 64
+# Bound on per-chunk float64 accumulator entries across all chunks.
+_ANCHOR_SCRATCH = 1 << 22
+
+
+def _anchor_chunks(n_rows, width):
+    return max(1, min(_ANCHOR_CHUNKS, n_rows, _ANCHOR_SCRATCH // max(width, 1)))
+
+
+@numba.njit(parallel=True, cache=True)
+def _sampled_mean_if_finite(data, rows, n_chunks):
+    """Column means of ``data[rows]`` in float64, and whether all are finite."""
+    n_rows = rows.shape[0]
+    n_features = data.shape[1]
+    chunk_size = (n_rows + n_chunks - 1) // n_chunks
+    sums = np.zeros((n_chunks, n_features), dtype=np.float64)
+    finite = np.ones(n_chunks, dtype=np.bool_)
+    for chunk in numba.prange(n_chunks):
+        for r in range(chunk * chunk_size, min((chunk + 1) * chunk_size, n_rows)):
+            row = rows[r]
+            for j in range(n_features):
+                value = np.float64(data[row, j])
+                if not np.isfinite(value):
+                    finite[chunk] = False
+                sums[chunk, j] += value
+    mean = np.zeros(n_features, dtype=np.float64)
+    for chunk in range(n_chunks):
+        mean += sums[chunk]
+    return mean / max(n_rows, 1), np.all(finite)
+
+
+@numba.njit(parallel=True, cache=True)
+def _centered_product(data, rows, mean, right):
+    """``(data[rows] - mean) @ right`` in float64."""
+    n_rows = rows.shape[0]
+    n_features, width = right.shape
+    shift = np.zeros(width, dtype=np.float64)
+    for j in range(n_features):
+        for t in range(width):
+            shift[t] += mean[j] * right[j, t]
+    result = np.empty((n_rows, width), dtype=np.float64)
+    for r in numba.prange(n_rows):
+        row = rows[r]
+        acc = np.zeros(width, dtype=np.float64)
+        for j in range(n_features):
+            value = np.float64(data[row, j])
+            for t in range(width):
+                acc[t] += value * right[j, t]
+        for t in range(width):
+            result[r, t] = acc[t] - shift[t]
+    return result
+
+
+@numba.njit(parallel=True, cache=True)
+def _centered_transpose_product(data, rows, mean, left, n_chunks):
+    """``(data[rows] - mean).T @ left`` in float64."""
+    n_rows = rows.shape[0]
+    n_features = data.shape[1]
+    width = left.shape[1]
+    chunk_size = (n_rows + n_chunks - 1) // n_chunks
+    partial = np.zeros((n_chunks, n_features, width), dtype=np.float64)
+    left_sums = np.zeros((n_chunks, width), dtype=np.float64)
+    for chunk in numba.prange(n_chunks):
+        for r in range(chunk * chunk_size, min((chunk + 1) * chunk_size, n_rows)):
+            row = rows[r]
+            for t in range(width):
+                left_sums[chunk, t] += left[r, t]
+            for j in range(n_features):
+                value = np.float64(data[row, j])
+                for t in range(width):
+                    partial[chunk, j, t] += value * left[r, t]
+    result = np.zeros((n_features, width), dtype=np.float64)
+    total = np.zeros(width, dtype=np.float64)
+    for chunk in range(n_chunks):
+        result += partial[chunk]
+        total += left_sums[chunk]
+    for j in range(n_features):
+        for t in range(width):
+            result[j, t] -= mean[j] * total[t]
+    return result
+
+
+def _dense_anchor_pca(data, rows, n_components, random_state):
+    """Randomized PCA of ``data[rows]`` for dense, finite, float data.
+
+    Follows sklearn's ``randomized_svd(n_iter=1, n_oversamples=8)`` (one
+    unnormalised power iteration, QR, small SVD, sign flip) with the same
+    random draws. Returns ``(u, s, components, mean, data)``, or None when the
+    data is not dense finite floating point, or has fewer sampled rows than
+    features (sklearn transposes those), so the caller falls back.
+    """
+    data = np.asarray(data)
+    if data.ndim != 2 or data.dtype.kind != "f" or rows.shape[0] < data.shape[1]:
+        return None
+    n_features = data.shape[1]
+    n_random = n_components + 8
+    mean, finite = _sampled_mean_if_finite(
+        data, rows, _anchor_chunks(rows.shape[0], n_features)
+    )
+    if not finite:
+        return None
+
+    n_chunks = _anchor_chunks(rows.shape[0], n_features * n_random)
+    q = random_state.normal(size=(n_features, n_random))
+    q = _centered_product(data, rows, mean, q)
+    q = _centered_transpose_product(data, rows, mean, q, n_chunks)
+    with _single_threaded_blas():
+        q, _ = scipy_qr(
+            _centered_product(data, rows, mean, q), mode="economic", check_finite=False
+        )
+        q = np.ascontiguousarray(q)
+        b = _centered_transpose_product(data, rows, mean, q, n_chunks).T
+        u_hat, s, vt = scipy_svd(
+            b, full_matrices=False, lapack_driver="gesdd", check_finite=False
+        )
+        u = q @ u_hat
+    u, vt = svd_flip(u, vt)
+    return u[:, :n_components], s[:n_components], vt[:n_components], mean, data
+
+
 def _anchor_reference(
     graph,
     data,
@@ -317,11 +440,28 @@ def _anchor_reference(
         )
         sample_mask = np.zeros(n_samples, dtype=np.bool_)
         sample_mask[sample] = True
-        data_sample = data[sample]
     else:
+        sample = np.arange(n_samples)
         sample_mask = np.ones(n_samples, dtype=np.bool_)
-        data_sample = data
 
+    dense_pca = None if issparse(data) else _dense_anchor_pca(
+        data, sample, n_components, random_state
+    )
+    if dense_pca is not None:
+        u, singular_values, components, feature_mean, data = dense_pca
+        if method == "sampled_pca":
+            anchor = _scale_anchor(u * singular_values)
+            return _pad_anchor(anchor, n_components, random_state), sample_mask
+        anchor = _centered_product(
+            data,
+            np.arange(n_samples),
+            feature_mean,
+            np.ascontiguousarray(components.T),
+        )
+        anchor = _pad_anchor(_scale_anchor(anchor), n_components, random_state)
+        return anchor, np.ones(n_samples, dtype=np.bool_)
+
+    data_sample = data[sample] if sample_size < n_samples else data
     if issparse(data_sample):
         feature_mean = np.asarray(data_sample.mean(axis=0)).ravel()
         centered_sample = data_sample.toarray() - feature_mean
@@ -349,27 +489,30 @@ def _anchor_reference(
         else:
             centered_sample = np.where(finite, data_sample, feature_mean) - feature_mean
 
-    u, singular_values, components = randomized_svd(
-        centered_sample,
-        n_components=n_components,
-        n_iter=1,
-        n_oversamples=8,
-        random_state=random_state,
-    )
-    if method == "sampled_pca":
-        anchor = _scale_anchor(u * singular_values)
-        return _pad_anchor(anchor, n_components, random_state), sample_mask
+    # Idle OpenBLAS threads keep spinning after threaded BLAS calls and stall
+    # the numba parallel regions of the layout that follows.
+    with _single_threaded_blas():
+        u, singular_values, components = randomized_svd(
+            centered_sample,
+            n_components=n_components,
+            n_iter=1,
+            n_oversamples=8,
+            random_state=random_state,
+        )
+        if method == "sampled_pca":
+            anchor = _scale_anchor(u * singular_values)
+            return _pad_anchor(anchor, n_components, random_state), sample_mask
 
-    if issparse(data):
-        anchor = np.asarray(data @ components.T)
-    else:
-        projection_data = np.asarray(data)
-        if not np.all(np.isfinite(projection_data)):
-            projection_data = np.where(
-                np.isfinite(projection_data), projection_data, feature_mean
-            )
-        anchor = projection_data @ components.T
-    anchor -= feature_mean @ components.T
+        if issparse(data):
+            anchor = np.asarray(data @ components.T)
+        else:
+            projection_data = np.asarray(data)
+            if not np.all(np.isfinite(projection_data)):
+                projection_data = np.where(
+                    np.isfinite(projection_data), projection_data, feature_mean
+                )
+            anchor = projection_data @ components.T
+        anchor -= feature_mean @ components.T
     anchor = _pad_anchor(_scale_anchor(anchor), n_components, random_state)
     return anchor, np.ones(n_samples, dtype=np.bool_)
 
@@ -612,13 +755,18 @@ def label_outliers(indptr, indices, labels, rng_state):
 
 @numba.njit(cache=True)
 def remap_labels(labels):
-    mapping = {}
-    unique_labels = np.unique(labels)
-    if unique_labels[0] == -1:
-        unique_labels = unique_labels[1:]
-    for i, l in enumerate(unique_labels):
-        mapping[l] = i
-    next_label = unique_labels.shape[0]
+    """Relabel to 0..k-1 in sorted label order; unlabelled (-1) nodes each get
+    a fresh label after those."""
+    n_slots = max(labels.max() + 1, 1)
+    mapping = np.full(n_slots, -1, dtype=np.int64)
+    for i in range(labels.shape[0]):
+        if labels[i] >= 0:
+            mapping[labels[i]] = 0
+    next_label = 0
+    for label in range(n_slots):
+        if mapping[label] >= 0:
+            mapping[label] = next_label
+            next_label += 1
     for i in range(labels.shape[0]):
         if labels[i] < 0:
             labels[i] = next_label
@@ -636,12 +784,29 @@ def initialize_labels(labels, n_parts, rng_state):
     return labels
 
 
-@numba.njit(cache=True)
 def initialize_labels_from_hubs(labels, n_parts, degrees):
-    hubs = np.argsort(degrees)[-n_parts:]
-    for i in range(n_parts):
-        labels[hubs[i]] = i
+    """Seed labels 0..n_parts-1 on the ``n_parts`` highest-degree nodes."""
+    n_parts = min(n_parts, degrees.shape[0])
+    if n_parts <= 0:
+        return labels
+    # A partial sort finds the hubs far faster than a full argsort.
+    hubs = np.argpartition(degrees, degrees.shape[0] - n_parts)[-n_parts:]
+    labels[hubs] = np.arange(n_parts, dtype=labels.dtype)
     return labels
+
+
+@numba.njit(cache=True)
+def _rotate(result, rotation):
+    """``result @ rotation`` without BLAS, whose idle spinning threads would
+    slow the numba parallel regions that follow."""
+    out = np.empty((result.shape[0], rotation.shape[1]), dtype=np.float32)
+    for i in range(result.shape[0]):
+        for j in range(rotation.shape[1]):
+            value = 0.0
+            for k in range(rotation.shape[0]):
+                value += result[i, k] * rotation[k, j]
+            out[i, j] = value
+    return out
 
 
 @numba.njit(cache=True)
@@ -884,17 +1049,6 @@ def _normalised_layout_edges_sparse(summed):
     edges.sort_indices()
     edges.data = np.clip(edges.data, 0.0, 1.0).astype(np.float32)
     return edges
-
-
-def _coarse_layout_threads(n_parts, available):
-    """Threads for a coarse layout: small levels finish sooner on a few threads
-    (less fork-join and cross-core traffic per epoch). Results do not depend
-    on the thread count."""
-    if n_parts < 2048:
-        return min(available, 4)
-    if n_parts < 8192:
-        return min(available, 8)
-    return available
 
 
 def _base_case_layout(graph, data, subset_mask, depth):
@@ -1162,38 +1316,26 @@ def label_propagation_init(
         resolved_negative_selection_range_mode,
         resolved_negative_selection_range_scale,
     )
-    available_threads = numba.get_num_threads()
-    numba.set_num_threads(_coarse_layout_threads(n_parts, available_threads))
-    try:
-        reduced_layout = optimize_layout_euclidean(
-            reduced_init,
-            reduced_init,
-            None,
-            None,
-            n_embedding_epochs,
-            n_parts,
-            epochs_per_sample,
-            a,
-            b,
-            rng_state,
-            resolved_repulsion_strength,
-            0.5,
-            resolved_negative_sample_rate,
-            parallel=recursive_parallel,
-            verbose=verbose,
-            densmap_kwds={},
-            tqdm_kwds={"desc": f"Init recursion depth {depth}", "position": 1},
-            move_other=False,
-            csr_indptr=layout_edges.indptr,
-            csr_indices=layout_edges.indices,
-            csr_data=layout_edges.data,
-            random_state=random_state,
-            optimizer="adam",
-            good_initialization=good_initialization,
-            negative_selection_range=negative_selection_range,
-        )
-    finally:
-        numba.set_num_threads(available_threads)
+    # The coarse layouts run many short epochs, so their epoch loop is fused
+    # into one numba call; changing numba's thread count between levels would
+    # leave parked OpenMP threads spinning and stall the following regions.
+    reduced_layout = optimize_layout_euclidean_coarse(
+        reduced_init,
+        layout_edges.indptr,
+        layout_edges.indices,
+        layout_edges.data,
+        n_embedding_epochs,
+        n_parts,
+        epochs_per_sample,
+        a,
+        b,
+        resolved_repulsion_strength,
+        0.5,
+        resolved_negative_sample_rate,
+        random_state,
+        good_initialization,
+        negative_selection_range,
+    )
 
     result = _expand_layout(
         graph.indptr,
@@ -1207,9 +1349,7 @@ def label_propagation_init(
 
     # Procustes alignment to PCA of the original data for better stability
     rotation = procrustes_align(data, result[subset_mask])
-    result = result @ rotation
-
-    return result
+    return _rotate(result, rotation)
 
 
 def recursive_init(
@@ -1265,7 +1405,8 @@ def recursive_init(
     verbose: bool (optional, default False)
         Whether to report progress.
     recursive_parallel: bool (optional, default True)
-        Passed as ``parallel`` to the coarse layout optimizations.
+        Retained for compatibility; it has no effect, as the Adam coarse
+        layouts always run in parallel.
     pca_random_state: numpy RandomState or None (optional, default None)
         Random state for the anchor PCA; defaults to ``random_state``.
     curve_schedule: str or dict (optional, default "strong_to_one")
