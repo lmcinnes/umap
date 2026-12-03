@@ -328,3 +328,53 @@ def test_label_propagation_init_restores_thread_count(multi_level_blobs):
     before = numba.get_num_threads()
     _fit(multi_level_blobs[:3000], n_epochs=5)
     assert numba.get_num_threads() == before
+
+
+class _FakeLib:
+    def __init__(self, internal_api, num_threads, user_api="blas"):
+        self.internal_api = internal_api
+        self.num_threads = num_threads
+        self.user_api = user_api
+
+
+@pytest.mark.parametrize(
+    "libs, spins",
+    [
+        ([], False),  # e.g. Apple Accelerate, which threadpoolctl cannot see
+        ([_FakeLib("openblas", 8)], True),
+        ([_FakeLib("openblas", 1)], False),
+        ([_FakeLib("mkl", 4)], True),
+        ([_FakeLib("blis", 2)], True),
+        ([_FakeLib("openmp", 8, user_api="openmp")], False),
+        ([_FakeLib("openblas", 1), _FakeLib("openblas", 12)], True),
+    ],
+)
+def test_blas_threads_spin(monkeypatch, libs, spins):
+    from types import SimpleNamespace
+
+    from umap import layouts
+
+    monkeypatch.setattr(
+        layouts, "_BLAS_CONTROLLER", SimpleNamespace(lib_controllers=libs)
+    )
+    assert layouts._blas_threads_spin() is spins
+
+
+@pytest.mark.parametrize("method", ["sampled_pca", "projected_pca", "full_pca"])
+@pytest.mark.parametrize("n_samples", [500, 3000])
+def test_anchor_reference_numba_and_blas_paths_agree(monkeypatch, method, n_samples):
+    data = np.random.RandomState(0).normal(size=(n_samples, 30)).astype(np.float32)
+    results = {}
+    for spins in (True, False):
+        monkeypatch.setattr(label_prop, "_blas_threads_spin", lambda: spins)
+        random_state = np.random.RandomState(1)
+        anchor, mask = label_prop._anchor_reference(
+            None, data, 2, method, 1000, random_state
+        )
+        results[spins] = anchor, mask, random_state.randint(1 << 30)
+    numba_anchor, numba_mask, numba_next = results[True]
+    blas_anchor, blas_mask, blas_next = results[False]
+    np.testing.assert_allclose(numba_anchor, blas_anchor, rtol=1e-4, atol=1e-5)
+    np.testing.assert_array_equal(numba_mask, blas_mask)
+    # Both paths consume the same random draws, so later levels are unaffected.
+    assert numba_next == blas_next

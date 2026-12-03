@@ -16,7 +16,11 @@ from scipy.sparse import csr_matrix, issparse
 from sklearn.preprocessing import normalize
 from sklearn.utils.extmath import randomized_svd, svd_flip
 
-from umap.layouts import _single_threaded_blas, optimize_layout_euclidean_coarse
+from umap.layouts import (
+    _blas_threads_spin,
+    _single_threaded_blas,
+    optimize_layout_euclidean_coarse,
+)
 from umap.utils import (
     FASTMATH_FLAGS,
     make_epochs_per_sample,
@@ -444,8 +448,14 @@ def _anchor_reference(
         sample = np.arange(n_samples)
         sample_mask = np.ones(n_samples, dtype=np.bool_)
 
-    dense_pca = None if issparse(data) else _dense_anchor_pca(
-        data, sample, n_components, random_state
+    # The numba PCA keeps threaded BLAS calls, whose spinning workers stall
+    # the numba layouts that follow, out of the anchor. Where BLAS does not
+    # spin (Apple Accelerate, single-threaded BLAS) randomized_svd below is
+    # faster; both paths draw the same random numbers.
+    dense_pca = (
+        None
+        if issparse(data) or not _blas_threads_spin()
+        else _dense_anchor_pca(data, sample, n_components, random_state)
     )
     if dense_pca is not None:
         u, singular_values, components, feature_mean, data = dense_pca
