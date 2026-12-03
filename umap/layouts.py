@@ -1807,15 +1807,41 @@ def _parallel_random_permutation(seed, n_values, n_chunks):
 
 
 _BLAS_CONTROLLER = None
+# threadpoolctl names of threaded BLAS libraries whose idle workers keep
+# spinning after a call (OpenBLAS; MKL and BLIS under OpenMP), stalling the
+# numba parallel regions that follow. Apple Accelerate is not visible to
+# threadpoolctl and does not leave spinning workers.
+_SPINNING_BLAS_APIS = ("openblas", "mkl", "blis")
 
 
-def _single_threaded_blas():
-    """Limit BLAS to one thread; the controller is built once because
-    discovering the loaded libraries costs far more than the dot it guards."""
+def _blas_controller():
+    """The threadpoolctl controller, built once because discovering the
+    loaded libraries costs far more than the BLAS calls it guards."""
     global _BLAS_CONTROLLER
     if _BLAS_CONTROLLER is None:
         _BLAS_CONTROLLER = ThreadpoolController()
-    return _BLAS_CONTROLLER.limit(limits=1, user_api="blas")
+    return _BLAS_CONTROLLER
+
+
+def _single_threaded_blas():
+    """Limit BLAS to one thread."""
+    return _blas_controller().limit(limits=1, user_api="blas")
+
+
+def _blas_threads_spin():
+    """Whether a multi-threaded BLAS that spins between calls is loaded.
+
+    Code that would otherwise interleave BLAS calls with numba parallel
+    regions uses this to choose numba kernels; where BLAS does not spin
+    (Apple Accelerate, or BLAS limited to one thread) BLAS is both faster and
+    harmless to the numba code around it.
+    """
+    return any(
+        lib.user_api == "blas"
+        and lib.internal_api in _SPINNING_BLAS_APIS
+        and lib.num_threads > 1
+        for lib in _blas_controller().lib_controllers
+    )
 
 
 # Projection buckets: about this many points per uniform-width bucket. The
