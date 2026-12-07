@@ -3668,6 +3668,12 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 accept_sparse=False,
                 ensure_all_finite=ensure_all_finite,
             )
+            if init.shape[0] != X.shape[0]:
+                raise ValueError(
+                    "init ndarray must have the same number of rows as the "
+                    f"number of samples in X, got {init.shape[0]} rows for "
+                    f"{X.shape[0]} samples"
+                )
         else:
             init = None
 
@@ -3727,6 +3733,10 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             self._data_was_uniqued = True
             # Use the unique subset for processing
             X_indexed = X[index]
+            # Align a user-supplied init with the deduplicated rows so it stays
+            # matched to X_indexed (the init is validated against the full X above).
+            if isinstance(self.init, np.ndarray):
+                init = init[index]
         else:
             # No uniquing needed - use original data directly
             index = None
