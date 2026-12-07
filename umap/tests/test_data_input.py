@@ -212,3 +212,28 @@ def test_fit_and_transform_do_not_modify_input(kwargs):
 
     np.testing.assert_array_equal(data, data_copy)
     np.testing.assert_array_equal(query, query_copy)
+
+
+def test_init_row_count_validation():
+    """A user-supplied init ndarray must have one row per input sample.
+
+    A mismatched init used to reach the compiled layout code and raise an
+    opaque IndexError; it should be rejected with a clear ValueError instead.
+    """
+    rng = np.random.RandomState(0)
+    data = rng.normal(size=(50, 4)).astype(np.float32)
+
+    # Too many rows is rejected before fitting.
+    with pytest.raises(ValueError, match="same number of rows"):
+        UMAP(init=rng.normal(size=(51, 2)).astype(np.float32), n_epochs=10).fit_transform(data)
+    # Too few rows is rejected too.
+    with pytest.raises(ValueError, match="same number of rows"):
+        UMAP(init=rng.normal(size=(10, 2)).astype(np.float32), n_epochs=10).fit_transform(data)
+
+    # A correctly sized init still fits, including when duplicates are removed:
+    # the init is aligned with the deduplicated rows and the result is mapped
+    # back to the original sample count.
+    duplicate_data = np.vstack([data, data[:10]])
+    init = rng.normal(size=(duplicate_data.shape[0], 2)).astype(np.float32)
+    embedding = UMAP(init=init, unique=True, n_epochs=10, random_state=0).fit_transform(duplicate_data)
+    assert embedding.shape[0] == duplicate_data.shape[0]
