@@ -1,3 +1,5 @@
+import numbers
+
 import numba
 import numpy as np
 from threadpoolctl import threadpool_limits
@@ -13,6 +15,26 @@ from umap.utils import (
 
 PUBLIC_OPTIMIZERS = ("adam", "momentum", "compatibility")
 GENERIC_NEGATIVE_SEARCH_MAX_CANDIDATES = 4
+
+# Rule behind negative_selection_range="auto". The hard-negative window holds
+#     R = clip(c * n ** (1 - beta), floor, ceiling)
+# points, and hard negatives are switched off (R = n) once R exceeds
+# max_fraction * n. beta = 0 keeps the window a fixed fraction of n, beta = 1
+# keeps it a fixed size. ceiling=None means no upper bound.
+#
+# Default: 15% of n, at least 1,000 and at most 200,000 points, off below about
+# 2,000 points. Measured on MNIST, Fashion-MNIST, C. elegans, 20 Newsgroups and
+# Wikipedia (Qwen3 embeddings) from 5k to 7M points: the best window is 10-20%
+# of n up to about 1M points, then stays near 35k-350k. Windows much below
+# that (a few thousand points at millions of points) lose long-range
+# repulsion and fragment the layout.
+NEGATIVE_SELECTION_PARAMS = {
+    "c": 0.15,
+    "beta": 0.0,
+    "floor": 1_000,
+    "ceiling": 200_000,
+    "max_fraction": 0.5,
+}
 # Below this size, waking numba threads costs more than a serial np.argsort.
 PARALLEL_ARGSORT_MIN_SIZE = 32_768
 
@@ -1580,6 +1602,68 @@ def _projection_order_and_source_ranks(head_embedding, tail_embedding, random_st
     return to_node_order, source_ranks
 
 
+def resolve_negative_selection_range(
+    n_vertices, negative_selection_range="auto", params=None
+):
+    """Resolve a ``negative_selection_range`` setting to a window size.
+
+    Parameters
+    ----------
+    n_vertices: int
+        Number of vertices negative samples are drawn from (the reference
+        embedding when transforming).
+    negative_selection_range: "auto", int or float
+        "auto" applies the size rule in ``NEGATIVE_SELECTION_PARAMS``. An int
+        is an absolute number of vertices. A float in (0, 1] is a fraction of
+        ``n_vertices``; 1.0 switches hard negatives off.
+    params: dict or None
+        Overrides of ``NEGATIVE_SELECTION_PARAMS`` for the "auto" rule.
+
+    Returns
+    -------
+    int
+        The window size, at most ``n_vertices``. Hard negatives are active
+        when it is smaller than ``n_vertices``.
+    """
+    n_vertices = max(int(n_vertices), 1)
+    value = negative_selection_range
+    if isinstance(value, str):
+        if value != "auto":
+            raise ValueError(
+                "negative_selection_range must be 'auto', a positive int, "
+                f"or a float in (0, 1]; got {value!r}"
+            )
+        p = (
+            NEGATIVE_SELECTION_PARAMS
+            if params is None
+            else {**NEGATIVE_SELECTION_PARAMS, **params}
+        )
+        window = float(p["c"]) * float(n_vertices) ** (1.0 - float(p["beta"]))
+        window = max(window, float(p["floor"]))
+        if p["ceiling"] is not None:
+            window = min(window, float(p["ceiling"]))
+        if window > float(p["max_fraction"]) * n_vertices:
+            return n_vertices
+        return int(min(n_vertices, max(1, round(window))))
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError("negative_selection_range must not be a bool")
+    if isinstance(value, numbers.Integral):
+        if value <= 0:
+            raise ValueError("negative_selection_range must be positive")
+        return int(min(n_vertices, value))
+    if isinstance(value, numbers.Real):
+        if not 0.0 < value <= 1.0:
+            raise ValueError(
+                "a float negative_selection_range is a fraction of the data "
+                f"and must be in (0, 1]; got {value!r}"
+            )
+        return int(min(n_vertices, max(1, round(float(value) * n_vertices))))
+    raise ValueError(
+        "negative_selection_range must be 'auto', a positive int, "
+        f"or a float in (0, 1]; got {value!r}"
+    )
+
+
 def _generic_negative_search_candidates(
     n_vertices,
     negative_selection_range,
@@ -1919,7 +2003,7 @@ def optimize_layout_euclidean(
     optimizer="adam",
     good_initialization=False,
     random_state=None,
-    negative_selection_range=200_000,
+    negative_selection_range="auto",
     negative_sample_scale=None,
     exclude_graph_neighbors=False,
     negative_sample_scale_adaptation_samples=128,
@@ -1998,11 +2082,13 @@ def optimize_layout_euclidean(
     random_state: np.random.RandomState, optional (default None)
         A random number generator instance used by the modern optimizers. If
         None, one is derived deterministically from ``rng_state``.
-    negative_selection_range: int, optional (default 200_000)
+    negative_selection_range: "auto", int or float, optional (default "auto")
         For the large-input Adam and momentum kernels, draw negative samples
         from a window of this many vertices in a random projection ordering
         of the embedding (hard negatives) when it is smaller than the number
-        of vertices.
+        of vertices. "auto" sizes the window from the number of vertices
+        (see ``resolve_negative_selection_range``), an int is an absolute
+        count and a float in (0, 1] is a fraction of the vertices.
     negative_sample_scale: float, optional (default None)
         Explicit multiplier for repulsive negative-sample gradients in the
         large-input Adam and momentum kernels. If None, use the configured
@@ -2029,6 +2115,9 @@ def optimize_layout_euclidean(
     """
 
     dim = head_embedding.shape[1]
+    negative_selection_range = resolve_negative_selection_range(
+        n_vertices, negative_selection_range
+    )
     if random_state is None:
         random_state = _random_state_from_rng_state(rng_state)
     resolved_negative_sample_scale = (
@@ -2943,7 +3032,7 @@ def optimize_layout_generic(
     csr_indices=None,
     good_initialization=False,
     random_state=None,
-    negative_selection_range=200_000,
+    negative_selection_range="auto",
 ):
     """Improve an embedding using stochastic gradient descent to minimize the
     fuzzy set cross entropy between the 1-skeletons of the high dimensional
@@ -3026,9 +3115,10 @@ def optimize_layout_generic(
         Random state to use for the optimization. If None, a new random state will be created
         using np.random.RandomState.
 
-    negative_selection_range: int (optional, default 200000)
+    negative_selection_range: "auto", int or float (optional, default "auto")
         Effective reference set size used to derive the number of force-ranked
-        candidates for each negative sample. The tournament size is
+        candidates for each negative sample, resolved as in
+        ``resolve_negative_selection_range``. The tournament size is
         ``min(4, max(1, n_vertices // negative_selection_range))``.
 
     output_metric: callable (optional, default dist.euclidean)
@@ -3046,6 +3136,9 @@ def optimize_layout_generic(
     """
 
     dim = head_embedding.shape[1]
+    negative_selection_range = resolve_negative_selection_range(
+        n_vertices, negative_selection_range
+    )
 
     if random_state is None:
         random_state = _random_state_from_rng_state(rng_state)

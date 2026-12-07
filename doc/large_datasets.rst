@@ -579,12 +579,13 @@ direction is favored. Because nearby negatives push harder, UMAP scales
 the repulsion of hard negatives down to keep the overall balance of
 forces, adapting the scale during the first half of the optimization.
 
-The default ``negative_selection_range`` is 200,000. For datasets smaller
-than that every point is in the window and sampling is uniform, as
-before, so hard negative sampling only switches on for large datasets.
-To see what it does we can compare against setting
-``negative_selection_range`` to the size of the dataset, which switches it
-off:
+By default (``negative_selection_range="auto"``) the window holds 15% of
+the dataset, at least 1,000 and at most 200,000 points. Below about
+2,000 points it would cover more than half of the data, so hard negative
+sampling is switched off there. On this dataset the window is the
+200,000-point ceiling. To see what hard negatives do we can compare
+against setting ``negative_selection_range=1.0``, a window of the whole
+dataset, which switches them off:
 
 .. code:: python3
 
@@ -592,7 +593,7 @@ off:
         metric="cosine",
         compatibility_layout=False,
         repulsion_strength=8,
-        negative_selection_range=data.shape[0],
+        negative_selection_range=1.0,
         precomputed_knn=knn,
         random_state=42,
     ).fit_transform(data)
@@ -689,7 +690,7 @@ To summarize the lessons for very large datasets:
   structure to preserve, and values of 4 to 16 work well with the new
   optimizer.
 * **Hard negative sampling** makes that repulsion count where it matters.
-  It is on by default for datasets larger than 200,000 points, and adds
+  It is on by default for datasets of more than about 2,000 points, and adds
   around 40% to the optimization time in return for noticeably finer
   structure.
 * The new optimizer is **reproducible** with a fixed ``random_state``
