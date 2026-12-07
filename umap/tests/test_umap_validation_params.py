@@ -75,6 +75,12 @@ def test_umap_bad_metric(nn_data):
         u.fit(nn_data)
 
 
+def test_umap_rejects_negative_precomputed_distances():
+    distances = np.array([[0.0, -1.0, 2.0], [-1.0, 0.0, 2.0], [2.0, 2.0, 0.0]])
+    with pytest.raises(ValueError, match="Negative values"):
+        UMAP(metric="precomputed", n_neighbors=2).fit(distances)
+
+
 def test_umap_negative_learning_rate(nn_data):
     u = UMAP(learning_rate=-1.5)
     with pytest.raises(ValueError):

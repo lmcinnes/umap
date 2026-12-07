@@ -3858,6 +3858,8 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     X_indexed, metric=_m, **self._metric_kwds
                 )
             except (ValueError, TypeError) as e:
+                if self.metric == "precomputed":
+                    raise
                 # metric is numba.jit'd or not supported by sklearn,
                 # fallback to pairwise special
 
