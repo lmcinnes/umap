@@ -47,6 +47,7 @@ from umap.layouts import (
     optimize_layout_euclidean,
     optimize_layout_generic,
     optimize_layout_inverse,
+    resolve_negative_selection_range,
     validate_optimizer,
 )
 from umap.label_prop import label_propagation_init, recursive_init
@@ -1694,7 +1695,7 @@ def simplicial_set_embedding(
     compatibility_layout=None,
     optimizer=None,
     tqdm_kwds=None,
-    negative_selection_range=200_000,
+    negative_selection_range="auto",
     negative_sample_scale=None,
     exclude_graph_neighbors=False,
     negative_sample_scale_adaptation_samples=128,
@@ -1849,10 +1850,12 @@ def simplicial_set_embedding(
     tqdm_kwds: dict
         Key word arguments to be used by the tqdm progress bar.
 
-    negative_selection_range: int (optional, default 200_000)
+    negative_selection_range: "auto", int or float (optional, default "auto")
         Modern optimizers only: size of the local window, in a random
         projection ordering of the embedding, from which hard negative samples
-        are drawn on large datasets.
+        are drawn. "auto" sizes it from the number of vertices, an int is an
+        absolute count and a float in (0, 1] a fraction of the vertices. See
+        ``umap.layouts.resolve_negative_selection_range``.
 
     negative_sample_scale: float or None (optional, default None)
         Modern Euclidean optimizers only: repulsion multiplier for hard
@@ -2743,11 +2746,14 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         while still optimizing in parallel. With
         ``compatibility_layout=True`` only 'compatibility' (or None) is valid.
 
-    negative_selection_range: int (optional, default 200_000)
-        Modern optimizers only. When the dataset is larger than this, negative
-        samples are drawn from a window of this many points in a random
-        projection ordering of the current embedding (harder negatives)
-        rather than from all points.
+    negative_selection_range: "auto", int or float (optional, default "auto")
+        Modern optimizers only. When this window is smaller than the dataset,
+        negative samples are drawn from a window of this many points in a
+        random projection ordering of the current embedding (harder
+        negatives) rather than from all points. "auto" sizes the window from
+        the dataset size; an int gives an absolute number of points and a
+        float in (0, 1] a fraction of the dataset (1.0 switches hard negatives
+        off).
 
     negative_sample_scale: float or None (optional, default None)
         Modern Euclidean optimizers only. Multiplier for the repulsive force
@@ -2851,7 +2857,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         precomputed_knn=(None, None, None),
         compatibility_layout=None,
         optimizer=None,
-        negative_selection_range=200_000,
+        negative_selection_range="auto",
         negative_sample_scale=None,
         exclude_graph_neighbors=False,
         negative_sample_scale_adaptation_samples=128,
@@ -2980,6 +2986,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             raise ValueError("set_op_mix_ratio must be between 0.0 and 1.0")
         if self.repulsion_strength < 0.0:
             raise ValueError("repulsion_strength cannot be negative")
+        resolve_negative_selection_range(1, self.negative_selection_range)
         if self.negative_sample_scale is not None and self.negative_sample_scale < 0.0:
             raise ValueError("negative_sample_scale cannot be negative")
         if self.negative_sample_scale_adaptation_samples < 0:
