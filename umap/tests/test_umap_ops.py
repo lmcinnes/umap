@@ -154,6 +154,37 @@ def test_fuzzy_simplicial_set_matches_sparse_expression(mix_ratio):
     np.testing.assert_array_equal(result_dists.toarray(), expected_dists.toarray())
 
 
+@pytest.mark.parametrize("force_approximation", [False, True])
+def test_transform_graph_ignores_distances_above_disconnection_distance(
+    force_approximation,
+):
+    near = np.array([0.03, 0.12, 0.22, 0.37, 0.55], dtype=np.float32)
+    far = np.linspace(1.05, 1.35, 7, dtype=np.float32)
+    query = np.zeros((1, 1), dtype=np.float32)
+
+    def transform_graph(far_points):
+        data = np.concatenate((near, far_points)).reshape(-1, 1)
+        model = UMAP(
+            n_neighbors=8,
+            n_epochs=10,
+            n_jobs=1,
+            random_state=4,
+            init="random",
+            compatibility_layout=True,
+            force_approximation_algorithm=force_approximation,
+            nearest_neighbor_backend="pynndescent",
+            disconnection_distance=1.0,
+            transform_mode="graph",
+        ).fit(data)
+        return model.transform(query).toarray()[0]
+
+    close_outliers = transform_graph(far)
+    distant_outliers = transform_graph(far + 5)
+    assert np.all(close_outliers[: len(near)] > 0)
+    assert np.all(close_outliers[len(near) :] == 0)
+    np.testing.assert_array_equal(close_outliers, distant_outliers)
+
+
 def test_transform_cache_uses_equal_input_copy_and_detects_mutation():
     data, _ = make_blobs(
         n_samples=40,
@@ -432,6 +463,33 @@ def test_disconnected_data(num_isolates, metric, force_approximation):
         assert number_of_nan >= num_isolates * model.n_components
 
 
+@pytest.mark.parametrize("force_approximation", [False, True])
+def test_update_respects_disconnection_distance(force_approximation):
+    rng = np.random.default_rng(12)
+    original = rng.normal(scale=0.05, size=(30, 4)).astype(np.float32)
+    new = rng.normal(loc=5, scale=0.05, size=(3, 4)).astype(np.float32)
+    model = UMAP(
+        n_neighbors=10,
+        n_epochs=10,
+        n_jobs=1,
+        random_state=72,
+        init="random",
+        compatibility_layout=True,
+        force_approximation_algorithm=force_approximation,
+        nearest_neighbor_backend="pynndescent",
+        disconnection_distance=1.0,
+    ).fit(original)
+
+    model.update(new)
+
+    boundary = len(original)
+    assert model.graph_.shape == (len(original) + len(new),) * 2
+    assert model.graph_[:boundary, boundary:].nnz == 0
+    assert model.graph_[boundary:, :boundary].nnz == 0
+    assert model.graph_[:boundary, :boundary].nnz > 0
+    assert model.graph_[boundary:, boundary:].nnz > 0
+
+
 def test_disconnection_distance_keeps_sigma_finite():
     """A point whose k-nn list mixes kept and pruned neighbours must keep a finite
     sigma, so that its remaining edges are weighted by the usual kernel rather
@@ -612,6 +670,27 @@ def test_umap_update_new_points_without_original_neighbors(iris):
     assert np.all(np.isfinite(model.embedding_))
 
 
+@pytest.mark.parametrize("force_approximation_algorithm", [False, True])
+def test_umap_update_densmap(iris, force_approximation_algorithm):
+    # update() must recompute the graph distances used by densMAP and
+    # output_dens for the enlarged dataset instead of reusing the ones from fit
+    model = UMAP(
+        n_epochs=20,
+        densmap=True,
+        output_dens=True,
+        random_state=42,
+        force_approximation_algorithm=force_approximation_algorithm,
+    ).fit(iris.data[:100])
+    model.update(iris.data[100:])
+    assert model.embedding_.shape == (150, 2)
+    assert model.graph_dists_.shape == (150, 150)
+    assert model.rad_orig_.shape == (150,)
+    assert model.rad_emb_.shape == (150,)
+    assert np.all(np.isfinite(model.embedding_))
+    assert np.all(np.isfinite(model.rad_orig_))
+    assert np.all(np.isfinite(model.rad_emb_))
+
+
 def test_umap_update_init_uses_graph_neighbors_with_ties(monkeypatch):
     # With duplicate points many neighbours tie at the k-th distance; the new
     # points must be initialised from the same neighbours the graph used.
@@ -724,6 +803,26 @@ def test_component_layout_linkage_input_invariance(nn_data, linkage):
     ]
     for layout in layouts[1:]:
         assert_array_equal(layouts[0], layout)
+
+
+def test_component_layout_average_linkage_sparse_input_with_implicit_zeros(nn_data):
+    dmat = pairwise_distances(nn_data[:300])
+    n_components = 30
+    component_labels = np.arange(dmat.shape[0]) % n_components
+    dmat[dmat > np.median(dmat)] = 0.0
+    layouts = [
+        component_layout(
+            data,
+            n_components,
+            component_labels,
+            2,
+            np.random.RandomState(42),
+            metric="precomputed",
+            metric_kwds={"linkage": "average"},
+        )
+        for data in (dmat, csr_matrix(dmat))
+    ]
+    np.testing.assert_allclose(layouts[0], layouts[1])
 
 
 @pytest.mark.parametrize("set_op_mix_ratio", [1.0, 0.7, 0.5, 0.0])

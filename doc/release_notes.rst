@@ -3,6 +3,20 @@ Release Notes
 
 Some notes on new features in various releases
 
+Changes since 0.6.0
+-------------------
+
+* ``negative_selection_range`` now defaults to ``"auto"``, which sizes the
+  hard-negative window from the data: 15% of the points, at least 1,000 and
+  at most 200,000. Hard negatives are now used from about 2,000 points
+  instead of only above 200,000, which improves neighbor preservation and
+  reduces tearing on mid-sized datasets. Layouts of datasets above about
+  1.33 million points are unchanged. The parameter also accepts an absolute
+  count (int) or a fraction of the data (a float in (0, 1]; ``1.0`` switches
+  hard negatives off). This affects only the new pipeline
+  (``compatibility_layout=False``); the compatibility layout and DensMAP are
+  unchanged.
+
 What's new in 0.6
 -----------------
 

@@ -4,7 +4,6 @@
 import numba
 import numpy as np
 import scipy.stats
-from sklearn.metrics import pairwise_distances
 
 from umap.utils import FASTMATH_FLAGS
 
@@ -550,7 +549,7 @@ def haversine(x, y):
     sin_lat = np.sin(0.5 * (x[0] - y[0]))
     sin_long = np.sin(0.5 * (x[1] - y[1]))
     result = np.sqrt(sin_lat**2 + np.cos(x[0]) * np.cos(y[0]) * sin_long**2)
-    return 2.0 * np.arcsin(result)
+    return 2.0 * np.arcsin(np.minimum(result, 1.0))
 
 
 @numba.njit()
@@ -1161,7 +1160,8 @@ def spherical_gaussian_grad(x, y):  # pragma: no cover
 
 def get_discrete_params(data, metric):
     if metric == "ordinal":
-        return {"support_size": float(data.max() - data.min()) / 2.0}
+        support_size = float(data.max() - data.min()) / 2.0
+        return {"support_size": support_size if support_size != 0 else 1.0}
     elif metric == "count":
         min_count = scipy.stats.tmin(data)
         max_count = scipy.stats.tmax(data)
@@ -1176,7 +1176,10 @@ def get_discrete_params(data, metric):
         max_length = scipy.stats.tmax(lengths)
         max_dist = max_length / 1.5  # heuristic
         normalisation = max_dist / 2.0  # heuristic
-        return {"normalisation": normalisation, "max_dist": max_dist / 2.0}  # heuristic
+        return {
+            "normalisation": normalisation if normalisation != 0 else 1.0,
+            "max_dist": max_dist / 2.0,
+        }  # heuristic
 
     else:
         return {}
@@ -1212,11 +1215,12 @@ def count_distance(x, y, poisson_lambda=1.0, normalisation=1.0):
 
     log_lambda = np.log(poisson_lambda)
 
+    # log_k_factorial holds log(k!) for the current k
     if lo < 2:
         log_k_factorial = 0.0
     elif lo < 10:
         log_k_factorial = 0.0
-        for k in range(2, lo):
+        for k in range(2, lo + 1):
             log_k_factorial += np.log(k)
     else:
         log_k_factorial = approx_log_Gamma(lo + 1)
@@ -1225,7 +1229,7 @@ def count_distance(x, y, poisson_lambda=1.0, normalisation=1.0):
 
     for k in range(lo, hi):
         result += k * log_lambda - poisson_lambda - log_k_factorial
-        log_k_factorial += np.log(k)
+        log_k_factorial += np.log(k + 1)
 
     return result / normalisation
 
@@ -1279,7 +1283,7 @@ def levenshtein(x, y, normalisation=1.0, max_distance=20):
         if np.min(v0) > max_distance:
             return float(max_distance) / normalisation
 
-    return float(v0[y_len]) / normalisation
+    return float(min(v0[y_len], max_distance)) / normalisation
 
 
 @numba.njit()
@@ -1306,6 +1310,12 @@ def levenshtein_myers_ascii(x, y, normalisation=1.0, max_distance=20):
 
     if abs(x_len - y_len) > max_distance:
         return float(max_distance) / normalisation
+
+    # An empty x would make top_bit below 1 << -1, which is undefined
+    if x_len == 0:
+        return float(y_len) / normalisation
+    if y_len == 0:
+        return float(x_len) / normalisation
 
     # Myers' bit-parallel algorithm is limited to word size
     # fall back to levenshtein if words are large
@@ -1511,6 +1521,7 @@ def chunked_parallel_special_metric(X, Y=None, metric=hellinger, chunk_size=16):
 def pairwise_special_metric(
     X, Y=None, metric="hellinger", kwds=None, ensure_all_finite=True
 ):
+    from sklearn.metrics import pairwise_distances  # deferred: costly at import
     if callable(metric):
         if kwds is not None:
             kwd_vals = tuple(kwds.values())
@@ -1595,6 +1606,7 @@ def _float_return_type(metric, row_type):
 
 def numba_aware_pairwise_distances(X, metric, Y=None, **kwds):
     """Same output as sklearn's ``pairwise_distances``; numba metrics loop in numba."""
+    from sklearn.metrics import pairwise_distances  # deferred: costly at import
     if (
         kwds
         or not isinstance(metric, numba.core.registry.CPUDispatcher)

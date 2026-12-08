@@ -1,6 +1,11 @@
 import numpy as np
 import numba
-from numpy.testing import assert_array_almost_equal, assert_array_equal
+import scipy.stats
+from numpy.testing import (
+    assert_allclose,
+    assert_array_almost_equal,
+    assert_array_equal,
+)
 import umap.distances as dist
 import umap.sparse as spdist
 
@@ -486,6 +491,71 @@ def test_haversine(spatial_data):
     )
 
 
+def _spherical_angle(x, y):
+    # Cartesian atan2 reference avoids the haversine arcsin endpoint.
+    def unit_vector(point):
+        latitude, longitude = np.asarray(point, dtype=np.float64)
+        return np.array(
+            [
+                np.cos(latitude) * np.cos(longitude),
+                np.cos(latitude) * np.sin(longitude),
+                np.sin(latitude),
+            ]
+        )
+
+    u, v = unit_vector(x), unit_vector(y)
+    return np.arctan2(np.linalg.norm(np.cross(u, v)), np.dot(u, v))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize(
+    "x,y",
+    [
+        ([-89, 15], [89, -165]),
+        ([-85, 15], [85, -165]),
+        ([-70, 15], [70, -165]),
+        ([10, 20], [-10, 200]),
+        ([-45, 0], [45, 180]),
+        ([0, 0], [0, 180]),
+        ([30, 10], [31, 12]),
+        ([20, 20], [20, 20]),
+    ],
+)
+def test_haversine_finite_at_antipodes(dtype, x, y):
+    x, y = np.deg2rad(np.asarray([x, y], dtype=dtype))
+    expected = _spherical_angle(x, y)
+    atol = 1e-3 if dtype == np.float32 else 1e-7
+    for first, second in [(x, y), (y, x)]:
+        result = dist.haversine(first, second)
+        assert np.isfinite(result)
+        assert 0 <= result <= np.pi
+        assert result == pytest.approx(expected, abs=atol)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_haversine_pairwise_antipodes(dtype):
+    points = np.deg2rad(
+        np.asarray(
+            [[-89, 15], [89, -165], [-85, 15], [85, -165], [-70, 15], [70, -165]],
+            dtype=dtype,
+        )
+    )
+    expected = np.array([[_spherical_angle(x, y) for y in points] for x in points])
+    result = dist.numba_aware_pairwise_distances(points, metric=dist.haversine)
+    assert np.isfinite(result).all()
+    np.testing.assert_allclose(
+        result, expected, rtol=0, atol=1e-3 if dtype == np.float32 else 1e-7
+    )
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_haversine_preserves_nan(dtype):
+    result = dist.haversine(
+        np.array([np.nan, 0], dtype=dtype), np.zeros(2, dtype=dtype)
+    )
+    assert np.isnan(result)
+
+
 def test_hellinger(spatial_data):
     hellinger_data = np.abs(spatial_data[:-2].copy())
     hellinger_data = hellinger_data / hellinger_data.sum(axis=1)[:, np.newaxis]
@@ -710,6 +780,14 @@ def test_core_distances(levenshtein_fn, x, y, expected):
     assert levenshtein_fn(y, x) == float(expected)
 
 
+@pytest.mark.parametrize("x,y,expected", [("", "", 0), ("", "a", 1), ("", "abc", 3)])
+def test_empty_strings_without_jit(levenshtein_fn, x, y, expected):
+    # Compiled results for an empty string can depend on the platform (#1359),
+    # while the plain Python version raises on a negative shift.
+    assert levenshtein_fn.py_func(x, y) == float(expected)
+    assert levenshtein_fn.py_func(y, x) == float(expected)
+
+
 ASCII_TESTS = [
     ("\x00", "\x00", 0),  # NUL character
     ("\x7f", "\x7f", 0),  # DEL character
@@ -755,6 +833,29 @@ def test_max_dist_guard_normalised(levenshtein_fn):
     assert d == 2.0
 
 
+@pytest.mark.parametrize("normalisation", [1.0, 2.5])
+@pytest.mark.parametrize(
+    "x,y,cutoff,expected",
+    [
+        ("ab", "ba", 1, 1),
+        ("abc", "cab", 1, 1),
+        ("x" * 62 + "ab", "x" * 62 + "ba", 1, 1),
+        ("ab", "ba", 1.5, 1.5),
+        ("ab", "ba", 2, 2),
+        ("ab", "ba", 3, 2),
+        ("ab", "ba", 0, 0),
+    ],
+)
+def test_max_distance_caps_final_score(
+    levenshtein_fn, x, y, cutoff, expected, normalisation
+):
+    # Each pair has true edit distance two, including the long Myers fallback.
+    for first, second in [(x, y), (y, x)]:
+        assert levenshtein_fn(
+            first, second, normalisation=normalisation, max_distance=cutoff
+        ) == pytest.approx(expected / normalisation)
+
+
 def test_fallback_path(levenshtein_fn):
     x = "a" * 64
     y = "a" * 64
@@ -762,3 +863,72 @@ def test_fallback_path(levenshtein_fn):
     d = levenshtein_fn(x, y)
     assert isinstance(d, float)
     assert d == 0.0
+
+
+# --------------------
+# Count metric Tests (Poisson model)
+# --------------------
+
+
+@pytest.mark.parametrize(
+    "x,y",
+    [(0, 1), (0, 2), (0, 5), (1, 4), (2, 3), (3, 7), (9, 12), (10, 11), (11, 15)],
+)
+def test_count_distance_sums_poisson_log_pmf(x, y):
+    # The count distance from x to y is the sum of the Poisson log
+    # probabilities of the counts x, ..., y - 1.
+    poisson_lambda = 3.5
+    expected = scipy.stats.poisson.logpmf(np.arange(x, y), poisson_lambda).sum()
+    for a, b in ((x, y), (y, x)):
+        assert_allclose(
+            dist.count_distance(a, b, poisson_lambda=poisson_lambda),
+            expected,
+            rtol=1e-6,
+            atol=1e-5,
+        )
+
+
+def test_count_params_finite_with_zero_counts():
+    counts = np.array([0.0, 1.0, 2.0, 4.0, 7.0])
+    params = dist.get_discrete_params(counts, "count")
+    assert np.isfinite(params["normalisation"])
+    assert params["normalisation"] != 0.0
+    
+
+def test_umap_metric_docs_cover_builtin_metrics_and_kwds():
+    import pynndescent.distances as pynn_dist
+    from umap import UMAP
+    from umap.umap_ import fuzzy_simplicial_set
+
+    builtin_metrics = [
+        name for name in dist.named_distances if name not in dist.DISCRETE_METRICS
+    ]
+    shared_nn_metrics = [
+        name for name in builtin_metrics if name in pynn_dist.named_distances
+    ]
+    umap_only_metrics = [
+        name for name in builtin_metrics if name not in pynn_dist.named_distances
+    ]
+
+    for doc in (UMAP.__doc__, fuzzy_simplicial_set.__doc__):
+        assert doc is not None
+        assert "russelrao" not in doc
+        assert "cityblock" not in doc
+
+    for metric_name in builtin_metrics + ["precomputed"]:
+        assert metric_name in UMAP.__doc__, f"{metric_name} missing from UMAP docstring"
+    for kwarg in ("vinv", "sigma", "w", "p", "z", "cost", "max_iter", "regularization"):
+        assert f"{kwarg}" in UMAP.__doc__, f"metric_kwds key {kwarg} missing from UMAP docstring"
+
+    for metric_name in shared_nn_metrics + ["precomputed"]:
+        assert (
+            metric_name in fuzzy_simplicial_set.__doc__
+        ), f"{metric_name} missing from fuzzy_simplicial_set docstring"
+    for metric_name in umap_only_metrics:
+        assert (
+            f"* {metric_name}" not in fuzzy_simplicial_set.__doc__
+        ), f"UMAP-only metric {metric_name} should not be listed as string bullet in fuzzy_simplicial_set"
+    for kwarg in ("vinv", "sigma", "w", "p", "cost", "max_iter", "regularization"):
+        assert (
+            f"``{kwarg}``" in fuzzy_simplicial_set.__doc__
+        ), f"metric_kwds key {kwarg} missing from fuzzy_simplicial_set docstring"

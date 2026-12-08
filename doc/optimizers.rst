@@ -459,12 +459,29 @@ evaluated on data representative of the final application.
 ``negative_selection_range``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-By default this is ``200000``. For datasets no larger than the selection
-range all vertices are available as negative samples. On a larger
-dataset UMAP can instead select from a local window in an ordering of
-the current embedding. This offers harder negative examples, since
-candidates in such a window are more likely to lie near the source point
-in the embedding. Reducing the value makes the selection more local.
+Instead of drawing negative samples from all vertices, UMAP can select
+them from a local window in an ordering of the current embedding. This
+offers harder negative examples, since candidates in such a window are
+more likely to lie near the source point in the embedding. Reducing the
+window makes the selection more local.
+
+The default, ``"auto"``, sizes the window from the number of vertices:
+
+* 15% of the vertices,
+* but at least 1,000 and at most 200,000 vertices,
+* and switched off (all vertices available) when the window would cover
+  more than half of the data, which happens below about 2,000 vertices.
+
+This rule comes from sweeps on image, single-cell, text and Wikipedia
+embedding datasets from 5,000 to 7 million points. The best window was
+10–20% of the data up to about a million points, and stopped growing
+beyond that. Much smaller windows lose long-range repulsion: at millions
+of points, windows of a few thousand points let the layout contract and
+fragment.
+
+An int gives the window as an absolute number of vertices. A float in
+(0, 1] gives it as a fraction of the vertices; ``1.0`` switches hard
+negatives off.
 
 ``exclude_graph_neighbors``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -16,10 +16,7 @@ from scipy.optimize import curve_fit
 from sklearn.base import BaseEstimator, ClassNamePrefixFeaturesOutMixin
 from sklearn.utils import check_array, check_random_state
 from sklearn.utils.validation import check_is_fitted
-from sklearn.metrics import pairwise_distances
 from sklearn.preprocessing import normalize
-from sklearn.neighbors import KDTree
-from sklearn.decomposition import PCA, TruncatedSVD
 
 try:
     import joblib
@@ -50,6 +47,7 @@ from umap.layouts import (
     optimize_layout_euclidean,
     optimize_layout_generic,
     optimize_layout_inverse,
+    resolve_negative_selection_range,
     validate_optimizer,
 )
 from umap.label_prop import label_propagation_init, recursive_init
@@ -164,6 +162,37 @@ DISCONNECTION_DISTANCES = {
     "bit_jaccard": 1,
     "dice": 1,
 }
+
+# Metrics whose first keyword argument holds one value per feature (or per
+# pair of features). Their defaults in umap.distances are 2-dimensional
+# placeholders, so on data with any other number of features the compiled
+# metric would read past the end of the placeholder.
+FEATURE_SHAPED_METRIC_KWDS = {
+    "mahalanobis": ("vinv", 2),
+    "seuclidean": ("sigma", 1),
+    "standardised_euclidean": ("sigma", 1),
+    "wminkowski": ("w", 1),
+}
+
+
+def _check_metric_kwds_shape(metric, metric_kwds, n_features, kwds_name):
+    if not isinstance(metric, str) or metric not in FEATURE_SHAPED_METRIC_KWDS:
+        return
+    param, ndim = FEATURE_SHAPED_METRIC_KWDS[metric]
+    expected_shape = (n_features,) * ndim
+    if metric_kwds:
+        # metric_kwds are passed on to the metric positionally
+        shape = np.shape(next(iter(metric_kwds.values())))
+    else:
+        shape = (2,) * ndim
+    if shape != expected_shape:
+        message = (
+            f"metric '{metric}' needs {kwds_name}={{'{param}': ...}} with an "
+            f"array of shape {expected_shape}"
+        )
+        if metric_kwds:
+            message += f", got shape {shape}"
+        raise ValueError(message)
 
 
 def _input_hash_chunk(chunk):
@@ -991,38 +1020,65 @@ def fuzzy_simplicial_set(
         include:
 
         * euclidean (or l2)
-        * manhattan (or l1)
-        * cityblock
+        * manhattan (or l1, taxicab)
+        * chebyshev (or linfinity, linfty, linf)
+        * minkowski
+        * mahalanobis
+        * wminkowski (or weighted_minkowski)
+        * seuclidean (or standardised_euclidean)
         * braycurtis
         * canberra
-        * chebyshev
+        * haversine
+        * hellinger
+        * symmetric_kl
         * correlation
         * cosine
         * dice
         * hamming
         * jaccard
         * kulsinski
-        * ll_dirichlet
-        * mahalanobis
         * matching
-        * minkowski
         * rogerstanimoto
         * russellrao
-        * seuclidean
         * sokalmichener
         * sokalsneath
-        * sqeuclidean
         * yule
-        * wminkowski
+        * precomputed
 
-        Metrics that take arguments (such as minkowski, mahalanobis etc.)
-        can have arguments passed via the metric_kwds dictionary. At this
-        time care must be taken and dictionary elements must be ordered
-        appropriately; this will hopefully be fixed in the future.
+        Additional string metrics defined in ``pynndescent.distances.named_distances``
+        (including ``sqeuclidean``, ``jensen_shannon``, ``spearmanr``,
+        ``direct_cosine``, ``dot``, ``inner_product``, ``true_angular``, ``tsss``,
+        ``bit_hamming``, ``bit_jaccard``, ``wasserstein``, ``wasserstein_1d``,
+        ``kantorovich``, ``kantorovich_1d``, ``circular_wasserstein``,
+        ``circular_kantorovich``, and ``sinkhorn``) are also supported. UMAP-only
+        metrics in ``umap.distances`` (such as ``poincare``, ``softmax_hellinger``,
+        and ``ll_dirichlet``) should be passed as callables.
+
+        String metrics that accept parameters via ``metric_kwds`` are:
+
+        * ``minkowski``: ``p`` (float, default 2)
+        * ``wminkowski`` / ``weighted_minkowski``: ``w`` (1D weight array of
+          shape ``(n_features,)``, default ones), ``p`` (float, default 2)
+        * ``seuclidean`` / ``standardised_euclidean``: ``sigma`` (1D per-feature
+          variance array of shape ``(n_features,)``, default ones)
+        * ``mahalanobis``: ``vinv`` (2D inverse covariance array of shape
+          ``(n_features, n_features)``, default identity)
+        * ``wasserstein`` / ``kantorovich``: ``cost`` (2D cost array),
+          ``max_iter`` (int, default 100000)
+        * ``sinkhorn``: ``cost`` (2D cost array), ``regularization`` (float,
+          default 1.0)
+        * ``wasserstein_1d`` / ``kantorovich_1d`` / ``circular_wasserstein`` /
+          ``circular_kantorovich``: ``p`` (float, default 1)
+
+        Dictionary keys in ``metric_kwds`` must follow the parameter order
+        listed above because nearest-neighbor search passes ``metric_kwds``
+        values positionally.
 
     metric_kwds: dict (optional, default {})
-        Arguments to pass on to the metric, such as the ``p`` value for
-        Minkowski distance.
+        Arguments to pass on to the metric, such as ``{"p": 3}`` for
+        ``minkowski`` or ``{"vinv": inv_cov}`` for ``mahalanobis``. See
+        ``metric`` above for the built-in metrics that accept keyword
+        arguments and their parameter names.
 
     knn_indices: array of shape (n_samples, n_neighbors) (optional)
         If the k-nearest neighbors of each point has already been calculated
@@ -1648,7 +1704,7 @@ def simplicial_set_embedding(
     compatibility_layout=None,
     optimizer=None,
     tqdm_kwds=None,
-    negative_selection_range=200_000,
+    negative_selection_range="auto",
     negative_sample_scale=None,
     exclude_graph_neighbors=False,
     negative_sample_scale_adaptation_samples=128,
@@ -1690,13 +1746,13 @@ def simplicial_set_embedding(
     gamma: float
         Weight to apply to negative samples.
 
-    negative_sample_rate: int (optional, default 5)
+    negative_sample_rate: int
         The number of negative samples to select per positive sample
         in the optimization process. Increasing this value will result
         in greater repulsive force being applied, greater optimization
         cost, but slightly more accuracy.
 
-    n_epochs: int (optional, default 0), or list of int
+    n_epochs: int, or list of int
         The number of training epochs to be used in optimizing the
         low dimensional embedding. Larger values result in more accurate
         embeddings. If 0 is specified a value will be selected based on
@@ -1803,10 +1859,12 @@ def simplicial_set_embedding(
     tqdm_kwds: dict
         Key word arguments to be used by the tqdm progress bar.
 
-    negative_selection_range: int (optional, default 200_000)
+    negative_selection_range: "auto", int or float (optional, default "auto")
         Modern optimizers only: size of the local window, in a random
         projection ordering of the embedding, from which hard negative samples
-        are drawn on large datasets.
+        are drawn. "auto" sizes it from the number of vertices, an int is an
+        absolute count and a float in (0, 1] a fraction of the vertices. See
+        ``umap.layouts.resolve_negative_selection_range``.
 
     negative_sample_scale: float or None (optional, default None)
         Modern Euclidean optimizers only: repulsion multiplier for hard
@@ -1877,6 +1935,9 @@ def simplicial_set_embedding(
             low=-10.0, high=10.0, size=(graph.shape[0], n_components)
         ).astype(np.float32)
     elif isinstance(init, str) and init == "pca":
+        # Deferred: sklearn.decomposition is costly to import and rarely needed.
+        from sklearn.decomposition import PCA, TruncatedSVD
+
         if scipy.sparse.issparse(data):
             pca = TruncatedSVD(n_components=n_components, random_state=random_state)
         else:
@@ -1944,6 +2005,8 @@ def simplicial_set_embedding(
         init_data = np.array(init)
         if len(init_data.shape) == 2:
             if np.unique(init_data, axis=0).shape[0] < init_data.shape[0]:
+                from sklearn.neighbors import KDTree  # deferred: costly at import
+
                 tree = KDTree(init_data)
                 dist, ind = tree.query(init_data, k=2)
                 nndist = np.mean(dist[:, 1])
@@ -2382,34 +2445,63 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         required that this be a numba jit'd function. Valid string metrics
         include:
 
-        * euclidean
-        * manhattan
-        * chebyshev
+        * euclidean (or l2)
+        * manhattan (or l1, taxicab)
+        * chebyshev (or linfinity, linfty, linf)
         * minkowski
+        * poincare
         * canberra
         * braycurtis
         * mahalanobis
-        * wminkowski
-        * seuclidean
+        * wminkowski (or weighted_minkowski)
+        * seuclidean (or standardised_euclidean)
         * cosine
         * correlation
         * haversine
         * hamming
         * jaccard
         * dice
-        * russelrao
+        * matching
+        * russellrao
         * kulsinski
         * ll_dirichlet
         * hellinger
+        * softmax_hellinger
+        * symmetric_kl
         * rogerstanimoto
         * sokalmichener
         * sokalsneath
         * yule
+        * precomputed
 
-        Metrics that take arguments (such as minkowski, mahalanobis etc.)
-        can have arguments passed via the metric_kwds dictionary. At this
-        time care must be taken and dictionary elements must be ordered
-        appropriately; this will hopefully be fixed in the future.
+        Additional metrics defined in ``pynndescent.distances.named_distances``
+        (including ``sqeuclidean``, ``jensen_shannon``, ``spearmanr``,
+        ``direct_cosine``, ``dot``, ``inner_product``, ``true_angular``, ``tsss``,
+        ``bit_hamming``, ``bit_jaccard``, ``wasserstein``, ``wasserstein_1d``,
+        ``kantorovich``, ``kantorovich_1d``, ``circular_wasserstein``,
+        ``circular_kantorovich``, and ``sinkhorn``) are also accepted.
+
+        Built-in metrics that accept arguments via ``metric_kwds`` are:
+
+        * ``minkowski``: ``p`` (float, default 2)
+        * ``wminkowski`` / ``weighted_minkowski``: ``w`` (1D weight array of
+          shape ``(n_features,)``, default ones), ``p`` (float, default 2)
+        * ``seuclidean`` / ``standardised_euclidean``: ``sigma`` (1D per-feature
+          variance array of shape ``(n_features,)``, default ones)
+        * ``mahalanobis``: ``vinv`` (2D inverse covariance array of shape
+          ``(n_features, n_features)``, default identity)
+        * ``symmetric_kl``: ``z`` (float smoothing constant, default ``1e-11``;
+          supported only on the exact pairwise path when ``n_samples < 4096``
+          and ``force_approximation_algorithm=False``)
+
+        PyNNDescent optimal-transport metrics also accept ``metric_kwds``:
+        ``wasserstein`` / ``kantorovich`` (``cost``, ``max_iter=100000``),
+        ``sinkhorn`` (``cost``, ``regularization=1.0``), and
+        ``wasserstein_1d`` / ``kantorovich_1d`` / ``circular_wasserstein`` /
+        ``circular_kantorovich`` (``p=1``). Dictionary keys in ``metric_kwds``
+        must follow the parameter order in the metric signature because
+        approximate nearest-neighbor search, special-metric fallbacks, and
+        ``inverse_transform`` pass ``metric_kwds`` values positionally.
 
     n_epochs: int (optional, default None)
         The number of training epochs to be used in optimizing the
@@ -2518,8 +2610,11 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         by `np.random`.
 
     metric_kwds: dict (optional, default None)
-        Arguments to pass on to the metric, such as the ``p`` value for
-        Minkowski distance. If None then no arguments are passed on.
+        Arguments to pass on to the metric, such as ``{"p": 3}`` for
+        ``minkowski`` or ``{"vinv": inv_cov}`` for ``mahalanobis``. See
+        ``metric`` above for the built-in metrics that accept keyword
+        arguments, their parameter names, and their ordering requirements. If
+        None then no arguments are passed on.
 
     output_metric: string or function (optional, default 'euclidean')
         The metric of the embedding space. Non-Euclidean output metrics must
@@ -2660,11 +2755,14 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         while still optimizing in parallel. With
         ``compatibility_layout=True`` only 'compatibility' (or None) is valid.
 
-    negative_selection_range: int (optional, default 200_000)
-        Modern optimizers only. When the dataset is larger than this, negative
-        samples are drawn from a window of this many points in a random
-        projection ordering of the current embedding (harder negatives)
-        rather than from all points.
+    negative_selection_range: "auto", int or float (optional, default "auto")
+        Modern optimizers only. When this window is smaller than the dataset,
+        negative samples are drawn from a window of this many points in a
+        random projection ordering of the current embedding (harder
+        negatives) rather than from all points. "auto" sizes the window from
+        the dataset size; an int gives an absolute number of points and a
+        float in (0, 1] a fraction of the dataset (1.0 switches hard negatives
+        off).
 
     negative_sample_scale: float or None (optional, default None)
         Modern Euclidean optimizers only. Multiplier for the repulsive force
@@ -2803,7 +2901,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         precomputed_knn=(None, None, None),
         compatibility_layout=None,
         optimizer=None,
-        negative_selection_range=200_000,
+        negative_selection_range="auto",
         negative_sample_scale=None,
         exclude_graph_neighbors=False,
         negative_sample_scale_adaptation_samples=128,
@@ -2944,6 +3042,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             raise ValueError("set_op_mix_ratio must be between 0.0 and 1.0")
         if self.repulsion_strength < 0.0:
             raise ValueError("repulsion_strength cannot be negative")
+        resolve_negative_selection_range(1, self.negative_selection_range)
         if self.negative_sample_scale is not None and self.negative_sample_scale < 0.0:
             raise ValueError("negative_sample_scale cannot be negative")
         if self.negative_sample_scale_adaptation_samples < 0:
@@ -3105,6 +3204,9 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             self._inverse_distance_func = None
         else:
             raise ValueError("metric is neither callable nor a recognised string")
+        _check_metric_kwds_shape(
+            self.metric, self._metric_kwds, self._raw_data.shape[1], "metric_kwds"
+        )
         # set output distance metric
         if callable(self.output_metric):
             out_returns_grad = self._check_custom_metric(
@@ -3132,6 +3234,12 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             raise ValueError(
                 "output_metric is neither callable nor a recognised string"
             )
+        _check_metric_kwds_shape(
+            self.output_metric,
+            self._output_metric_kwds,
+            self.n_components,
+            "output_metric_kwds",
+        )
         # set angularity for NN search based on metric
         if self.metric in (
             "cosine",
@@ -3609,6 +3717,9 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 order="C",
                 ensure_all_finite=ensure_all_finite,
             )
+            if scipy.sparse.issparse(X):
+                # The sparse code expects a csr_matrix, not a csr_array
+                X = scipy.sparse.csr_matrix(X)
         self._raw_data = X
 
         # Handle all the optional arguments, setting default
@@ -3625,6 +3736,12 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 accept_sparse=False,
                 ensure_all_finite=ensure_all_finite,
             )
+            if init.shape[0] != X.shape[0]:
+                raise ValueError(
+                    "init ndarray must have the same number of rows as the "
+                    f"number of samples in X, got {init.shape[0]} rows for "
+                    f"{X.shape[0]} samples"
+                )
         else:
             init = None
 
@@ -3684,6 +3801,10 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             self._data_was_uniqued = True
             # Use the unique subset for processing
             X_indexed = X[index]
+            # Align a user-supplied init with the deduplicated rows so it stays
+            # matched to X_indexed (the init is validated against the full X above).
+            if isinstance(self.init, np.ndarray):
+                init = init[index]
         else:
             # No uniquing needed - use original data directly
             index = None
@@ -3695,7 +3816,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         if X_indexed.shape[0] <= self.n_neighbors:
             if X_indexed.shape[0] == 1:
                 self.embedding_ = np.zeros(
-                    (1, self.n_components)
+                    (X.shape[0], self.n_components)
                 )  # needed to sklearn comparability
                 return self
 
@@ -3974,6 +4095,16 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 y_full = check_array(
                     y, ensure_2d=False, ensure_all_finite=ensure_all_finite
                 )
+                if y_full.dtype == object:
+                    # check_array converts an object array of strings to float and
+                    # fails, but lets a pandas categorical of strings through as an
+                    # object array that numba cannot type.
+                    raise ValueError(
+                        "The labels in y must be numbers, but they have the dtype "
+                        "object, as a pandas categorical of strings does. Convert "
+                        "them to numbers first, for example with "
+                        "pandas.Categorical.codes."
+                    )
                 y_ = y_full[index] if self._data_was_uniqued else y_full
             if self.target_metric == "categorical":
                 if self.target_weight < 1.0:
@@ -4016,6 +4147,9 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 # Handle the small case as precomputed as before
                 if y.shape[0] < 4096:
                     try:
+                        # Deferred: sklearn.metrics is costly to import.
+                        from sklearn.metrics import pairwise_distances
+
                         ydmat = pairwise_distances(
                             y_, metric=self.target_metric, **self._target_metric_kwds
                         )
@@ -4299,6 +4433,9 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 order="C",
                 ensure_all_finite=ensure_all_finite,
             )
+            if scipy.sparse.issparse(X):
+                # The sparse code expects a csr_matrix, not a csr_array
+                X = scipy.sparse.csr_matrix(X)
         # Match the sparsity of the data the model was fit on; the distance
         # computations below assume both have the same format
         if self.metric != "precomputed":
@@ -4306,10 +4443,17 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 X = scipy.sparse.csr_matrix(X)
             elif not self._sparse_data and scipy.sparse.issparse(X):
                 X = X.toarray()
+            if X.shape[1] != self._raw_data.shape[1]:
+                raise ValueError(
+                    f"X has {X.shape[1]} features, but this UMAP model was fit on "
+                    f"data with {self._raw_data.shape[1]} features."
+                )
+                
         if getattr(self, "_input_hash_algorithm", None) == _INPUT_HASH_ALGORITHM:
             x_hash = _input_data_hash(X, self.n_jobs)
         else:
             x_hash = joblib.hash(X)
+            
         if x_hash == self._input_hash:
             if self.transform_mode == "embedding":
                 embedding = self.embedding_
@@ -4460,8 +4604,10 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             )
 
         dists = dists.astype(np.float32, order="C")
-        # Remove any nearest neighbours who's distances are greater than our disconnection_distance
-        indices[dists >= self._disconnection_distance] = -1
+        # Exclude disconnected neighbors from the graph and bandwidth calculation.
+        disconnected = dists >= self._disconnection_distance
+        indices[disconnected] = -1
+        dists[disconnected] = np.inf
         adjusted_local_connectivity = max(0.0, self.local_connectivity - 1.0)
         sigmas, rhos = smooth_knn_dist(
             dists,
@@ -4503,6 +4649,12 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             # n_epochs may be a list of epochs at which to save intermediate
             # embeddings; only the largest value matters here.
             n_epochs = int(np.max(self.n_epochs) // 3.0)
+
+        if n_epochs == 0:
+            # Small explicit budgets can leave no transform optimization steps.
+            if _input_dtype is not None and np.issubdtype(_input_dtype, np.floating):
+                embedding = embedding.astype(_input_dtype, copy=False)
+            return embedding
 
         graph.data[graph.data < (graph.data.max() / float(n_epochs))] = 0.0
         graph.eliminate_zeros()
@@ -4839,6 +4991,16 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
 
         return inv_transformed_points
 
+    def _disconnect_update_neighbors(self, indices, distances):
+        if np.isfinite(self._disconnection_distance):
+            disconnected = distances >= self._disconnection_distance
+            if disconnected.any():
+                # Approximate search indexes can own these arrays.
+                return np.where(disconnected, -1, indices), np.where(
+                    disconnected, np.inf, distances
+                )
+        return indices, distances
+
     def update(self, X, ensure_all_finite=True):
         if self.metric in ("bit_hamming", "bit_jaccard"):
             X = check_array(
@@ -4852,6 +5014,9 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 order="C",
                 ensure_all_finite=ensure_all_finite,
             )
+            if scipy.sparse.issparse(X):
+                # The sparse code expects a csr_matrix, not a csr_array
+                X = scipy.sparse.csr_matrix(X)
         random_state = check_random_state(self.transform_seed)
         rng_state = random_state.randint(INT32_MIN, INT32_MAX, 3).astype(np.int64)
 
@@ -4917,7 +5082,15 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     random_state,
                     verbose=self.verbose,
                 )
-                self.graph_, self._sigmas, self._rhos = fuzzy_simplicial_set(
+                knn_indices, knn_dists = self._disconnect_update_neighbors(
+                    knn_indices, knn_dists
+                )
+                (
+                    self.graph_,
+                    self._sigmas,
+                    self._rhos,
+                    self.graph_dists_,
+                ) = fuzzy_simplicial_set(
                     dmat,
                     self._n_neighbors,
                     random_state,
@@ -4930,6 +5103,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     self.local_connectivity,
                     True,
                     self.verbose,
+                    self.densmap or self.output_dens,
                     compatibility_layout=self._compatibility_layout,
                 )
             else:
@@ -4955,8 +5129,16 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     compatibility_layout=self._compatibility_layout,
                     nearest_neighbor_backend=self.nearest_neighbor_backend,
                 )
+                self._knn_indices, self._knn_dists = self._disconnect_update_neighbors(
+                    self._knn_indices, self._knn_dists
+                )
 
-                self.graph_, self._sigmas, self._rhos = fuzzy_simplicial_set(
+                (
+                    self.graph_,
+                    self._sigmas,
+                    self._rhos,
+                    self.graph_dists_,
+                ) = fuzzy_simplicial_set(
                     self._raw_data,
                     self.n_neighbors,
                     random_state,
@@ -4969,9 +5151,13 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     self.local_connectivity,
                     True,
                     self.verbose,
+                    self.densmap or self.output_dens,
                     compatibility_layout=self._compatibility_layout,
                 )
                 knn_indices = self._knn_indices
+
+            if self.densmap or self.output_dens:
+                self._densmap_kwds["graph_dists"] = self.graph_dists_
 
             init = np.zeros(
                 (self._raw_data.shape[0], self.n_components), dtype=np.float32
@@ -5020,10 +5206,18 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 self._knn_indices,
                 self._knn_dists,
             ) = self._knn_search_index.neighbor_graph
+            self._knn_indices, self._knn_dists = self._disconnect_update_neighbors(
+                self._knn_indices, self._knn_dists
+            )
 
             nn_metric = self._nn_metric()
 
-            self.graph_, self._sigmas, self._rhos = fuzzy_simplicial_set(
+            (
+                self.graph_,
+                self._sigmas,
+                self._rhos,
+                self.graph_dists_,
+            ) = fuzzy_simplicial_set(
                 self._raw_data,
                 self.n_neighbors,
                 random_state,
@@ -5036,8 +5230,12 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 self.local_connectivity,
                 True,
                 self.verbose,
+                self.densmap or self.output_dens,
                 compatibility_layout=self._compatibility_layout,
             )
+
+            if self.densmap or self.output_dens:
+                self._densmap_kwds["graph_dists"] = self.graph_dists_
 
             init = np.zeros(
                 (self._raw_data.shape[0], self.n_components), dtype=np.float32
