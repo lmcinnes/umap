@@ -1441,7 +1441,9 @@ def general_simplicial_set_intersection(
 ):
 
     if right_complement:
-        result = simplicial_set1.tocoo()
+        # The values are written into result.data below, and tocoo() can
+        # share its data array with the input (scipy >= 1.17 does for CSR).
+        result = simplicial_set1.tocoo(copy=True)
     else:
         result = (simplicial_set1 + simplicial_set2).tocoo()
     left = simplicial_set1.tocsr()
@@ -1888,7 +1890,9 @@ def simplicial_set_embedding(
         init = "spectral" if compatibility_layout else "recursive"
 
     if compatibility_layout:
-        graph = graph.tocoo()
+        # Copy so that pruning below never modifies the caller's graph;
+        # tocoo() can share the data array of a CSR input.
+        graph = graph.tocoo(copy=True)
         graph.sum_duplicates()
     else:
         # Modern kernels traverse the graph in CSR order. Copy so that pruning
