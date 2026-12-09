@@ -172,8 +172,9 @@ def _l9_epochs(embedding, indptr, edges, n_epochs, n_workers, table, *,
         layouts._l9_single_epoch_adam(
             e, e, indptr, edges, n, 1.577, 0.895, 1.0, dim, 1.0, 5 / 1.5, epoch,
             updates, adam_m, adam_v, 0.9, 0.99, to_order, source_ranks,
-            n if selection_range is None else selection_range, -1.0, exclude, table, n_workers,
-            hash_key, positions,
+            n if selection_range is None else selection_range, -1.0, exclude, table,
+            layouts._l9_make_attraction_table(1.577, 0.895), n_workers, hash_key,
+            positions,
         )
         updates[:] = 0.0
     return e
@@ -303,6 +304,24 @@ def test_l9_stateful_schedule_at_agrees_with_firing():
         assert np.mean(due != fires) < 1e-3
 
 
+@pytest.mark.parametrize("b", [0.6, 0.895, 1.2])
+def test_l9_attraction_table_matches_direct(b):
+    a = 1.577
+    table = layouts._l9_make_attraction_table(a, b)
+    attraction = -2.0 * a * b
+    empty = np.zeros(0, dtype=np.float32)
+    t = np.float32(2.0) ** np.random.RandomState(0).uniform(-34, 14, 20000).astype(np.float32)
+    tabled = np.array([layouts._l9_attraction(x, a, b, attraction, table) for x in t])
+    direct = np.array([layouts._l9_attraction(x, a, b, attraction, empty) for x in t])
+    np.testing.assert_allclose(tabled, direct, rtol=2e-4)
+    # Outside the table the coefficient is computed directly.
+    for x in (np.float32(2.0**-33), np.float32(2.0**12)):
+        assert layouts._l9_attraction(x, a, b, attraction, table) == layouts._l9_attraction(
+            x, a, b, attraction, empty
+        )
+    assert layouts._l9_attraction(np.float32(0.0), a, b, attraction, table) == 0.0
+
+
 @pytest.mark.parametrize("exclude", [False, True])
 @pytest.mark.parametrize("hash_key", [-1, 99])
 def test_l9_batched_source_matches_scalar(hash_key, exclude):
@@ -312,6 +331,7 @@ def test_l9_batched_source_matches_scalar(hash_key, exclude):
     n, window = 3000, 500
     embedding, indptr, edges = _random_l9_graph(rng, n, 12, 2)
     table = layouts._l9_make_table(1.577, 0.895, 1.0, window / n, 9)
+    attraction_table = layouts._l9_make_attraction_table(1.577, 0.895)
     order, ranks = layouts._projection_order_and_source_ranks(
         embedding, embedding, np.random.RandomState(2)
     )
@@ -333,12 +353,12 @@ def test_l9_batched_source_matches_scalar(hash_key, exclude):
             )
             layouts._l9_adam_source_gradient(
                 *common, 2, 5 / 1.5, epoch, scalar, order, ranks, selection_range,
-                window / n, False, exclude, table, hash_negatives, key,
+                window / n, False, exclude, table, attraction_table, hash_negatives, key,
                 negative_positions, use_window,
             )
             layouts._l9_source_gradient_2d(
                 *common, 5 / 1.5, epoch, batched, order, ranks, selection_range,
-                window / n, False, exclude, table, hash_negatives, key,
+                window / n, False, exclude, table, attraction_table, hash_negatives, key,
                 negative_positions, use_window, positive_rows, negative_rows,
             )
         assert np.abs(scalar).max() > 0

@@ -365,6 +365,48 @@ def _l9_lookup(t, table, bits=7):
 # Empty radial table: tells a kernel to compute repulsion directly.
 _L9_NO_TABLE = np.zeros(0, dtype=np.float64)
 
+# Attractive radial table: the coefficient -2ab t^(b-1) / (1 + a t^b) of a
+# positive edge at squared distance t, replacing a pow per edge. Graph
+# neighbours sit close: on fmnistX 2M, 99.99% of active edges have
+# 2^-24 <= t < 2^7. The table covers 2^-30 <= t < 2^10 with 2^7 float32 bins
+# per octave (21 KB, L1-resident); outside it the coefficient is computed.
+_L9_ATTRACTION_BITS = 7
+_L9_ATTRACTION_EXPONENT_LOW = 97
+_L9_ATTRACTION_EXPONENT_HIGH = 137
+
+
+@numba.njit(cache=True)
+def _l9_make_attraction_table(a, b):
+    bins = 1 << _L9_ATTRACTION_BITS
+    n_octaves = _L9_ATTRACTION_EXPONENT_HIGH - _L9_ATTRACTION_EXPONENT_LOW
+    table = np.empty(n_octaves * (bins + 1), np.float32)
+    for octave in range(n_octaves):
+        power = 2.0 ** (octave + _L9_ATTRACTION_EXPONENT_LOW - 127)
+        for k in range(bins + 1):
+            t = power * (1.0 + k / bins)
+            table[octave * (bins + 1) + k] = (
+                -2.0 * a * b * t ** (b - 1.0) / (1.0 + a * t**b)
+            )
+    return table
+
+
+@numba.njit(inline="always")
+def _l9_attraction_lookup(t, table):
+    """Interpolated attractive coefficient, or 1.0 (never a valid value, all
+    are negative) when ``t`` is outside the table."""
+    rawbits = np.float32(t).view(np.uint32)
+    exponent = (rawbits >> np.uint32(23)) & np.uint32(255)
+    if exponent < _L9_ATTRACTION_EXPONENT_LOW or exponent >= _L9_ATTRACTION_EXPONENT_HIGH:
+        return np.float32(1.0)
+    mantissa = rawbits & np.uint32(0x7FFFFF)
+    shift = 23 - _L9_ATTRACTION_BITS
+    k = mantissa >> np.uint32(shift)
+    frac = np.float32((mantissa & np.uint32((1 << shift) - 1)) * (1.0 / (1 << shift)))
+    offset = (int(exponent) - _L9_ATTRACTION_EXPONENT_LOW) * (
+        (1 << _L9_ATTRACTION_BITS) + 1
+    ) + int(k)
+    return table[offset] + frac * (table[offset + 1] - table[offset])
+
 
 @numba.njit(
     "void(f4[:, ::1], f4[:, ::1], i4[::1], i4[::1], i8, f8[::1], f8, f8, f8, i8, f8, f8[::1], f8[::1], f8[::1], i8, f4[:, ::1], i4[::1], i4[::1], i4[::1], i8, i8, f8, b1, f8[::1])",
@@ -2545,6 +2587,7 @@ def _l9_adam_source_gradient(
     transform_mode,
     exclude_graph_neighbors,
     radial_table,
+    attraction_table,
     hash_negatives,
     hash_key,
     negative_positions,
@@ -2585,28 +2628,23 @@ def _l9_adam_source_gradient(
         if fired == 0:
             continue
         to_node = edges[raw_index].to
-        # d^(2(b-1)) / (1 + a d^(2b)) with one pow: d^(2b) / (d^2 (1 + a d^(2b))).
         if dim == 2:
             d0 = c0 - tail_embedding[to_node, 0]
             d1 = c1 - tail_embedding[to_node, 1]
             dist_squared = d0 * d0
             dist_squared += d1 * d1
-            if dist_squared > 0.0:
-                power = pow(dist_squared, b)
-                grad_coeff = attraction * power / (dist_squared * (a * power + 1.0))
-                grad_d = grad_coeff * d0
-                u0 += grad_d
-                grad_d = grad_coeff * d1
-                u1 += grad_d
+            grad_coeff = _l9_attraction(dist_squared, a, b, attraction, attraction_table)
+            grad_d = grad_coeff * d0
+            u0 += grad_d
+            grad_d = grad_coeff * d1
+            u1 += grad_d
         else:
             other = tail_embedding[to_node]
             dist_squared = rdist(current, other)
-            if dist_squared > 0.0:
-                power = pow(dist_squared, b)
-                grad_coeff = attraction * power / (dist_squared * (a * power + 1.0))
-                for d in range(dim):
-                    grad_d = grad_coeff * (current[d] - other[d])
-                    updates[from_node, d] += grad_d
+            grad_coeff = _l9_attraction(dist_squared, a, b, attraction, attraction_table)
+            for d in range(dim):
+                grad_d = grad_coeff * (current[d] - other[d])
+                updates[from_node, d] += grad_d
 
         n_neg_samples = _l9_negatives_for_firing(fired, negatives_per_firing)
 
@@ -2696,9 +2734,15 @@ def _l9_adam_source_gradient(
 
 
 @numba.njit(fastmath=FASTMATH_FLAGS, inline="always")
-def _l9_attraction(dist_squared, a, b, attraction):
-    """Attractive coefficient -2ab d^(2(b-1)) / (1 + a d^(2b)) (0 at d = 0)."""
+def _l9_attraction(dist_squared, a, b, attraction, attraction_table):
+    """Attractive coefficient -2ab d^(2(b-1)) / (1 + a d^(2b)) (0 at d = 0),
+    from ``attraction_table`` where it covers ``dist_squared``."""
+    if attraction_table.shape[0] > 0:
+        coeff = _l9_attraction_lookup(dist_squared, attraction_table)
+        if coeff <= 0.0:
+            return coeff
     if dist_squared > 0.0:
+        # One pow: d^(2(b-1)) / (1 + a d^(2b)) = d^(2b) / (d^2 (1 + a d^(2b))).
         power = pow(dist_squared, b)
         return attraction * power / (dist_squared * (a * power + 1.0))
     return 0.0
@@ -2760,6 +2804,7 @@ def _l9_source_gradient_2d(
     transform_mode,
     exclude_graph_neighbors,
     radial_table,
+    attraction_table,
     hash_negatives,
     hash_key,
     negative_positions,
@@ -2843,7 +2888,9 @@ def _l9_source_gradient_2d(
         d0 = np.float32(c0 - tail_embedding[row, 0])
         d1 = np.float32(c1 - tail_embedding[row, 1])
         grad_coeff = np.float32(
-            _l9_attraction(np.float32(d0 * d0 + d1 * d1), a, b, attraction)
+            _l9_attraction(
+                np.float32(d0 * d0 + d1 * d1), a, b, attraction, attraction_table
+            )
         )
         u0 += grad_coeff * d0
         u1 += grad_coeff * d1
@@ -2896,6 +2943,7 @@ _I4_1D = numba.types.int32[::1]
         numba.types.float64,  # negative_sample_scale
         numba.types.boolean,  # exclude_graph_neighbors
         numba.types.float64[::1],  # radial_table
+        numba.types.float32[::1],  # attraction_table
         numba.types.int64,  # n_workers
         numba.types.int64,  # negative_hash_key
         _F4_2D,  # window_positions
@@ -2928,6 +2976,7 @@ def _l9_single_epoch_adam(
     negative_sample_scale,
     exclude_graph_neighbors,
     radial_table,
+    attraction_table,
     n_workers,
     negative_hash_key,
     window_positions,
@@ -2938,6 +2987,9 @@ def _l9_single_epoch_adam(
     sampling schedule depends only on them and the epoch ``n``, so nothing
     per edge is written. ``negatives_per_firing`` is the mean number of
     negative samples per positive one (negative_sample_rate / 1.5).
+
+    ``attraction_table`` comes from ``_l9_make_attraction_table(a, b)``; an
+    empty array computes every attractive coefficient directly.
 
     ``window_positions`` holds ``tail_embedding[to_node_order]`` (filled by
     ``_gather_rows`` for the current order) when the hard-negative window is
@@ -3007,6 +3059,7 @@ def _l9_single_epoch_adam(
                         transform_mode,
                         exclude_graph_neighbors,
                         radial_table,
+                        attraction_table,
                         hash_negatives,
                         hash_key,
                         negative_positions,
@@ -3036,6 +3089,7 @@ def _l9_single_epoch_adam(
                     transform_mode,
                     exclude_graph_neighbors,
                     radial_table,
+                    attraction_table,
                     hash_negatives,
                     hash_key,
                     negative_positions,
@@ -3682,6 +3736,9 @@ def optimize_layout_euclidean(
                 if _new_key is not None:
                     if _l9_key != _new_key:
                         _l9_table = _l9_make_table(*_new_key, 9)
+                        _l9_attraction_table = _l9_make_attraction_table(
+                            float(a), float(b_schedule[n])
+                        )
                         _l9_key = _new_key
                     if negative_selection_range_schedule[n] < n_vertices:
                         if window_positions.shape[0] != tail_embedding.shape[0]:
@@ -3713,6 +3770,7 @@ def optimize_layout_euclidean(
                         float(resolved_negative_sample_scale),
                         bool(exclude_graph_neighbors),
                         _l9_table,
+                        _l9_attraction_table,
                         numba.get_num_threads(),
                         int(negative_hash_key),
                         window_positions,
