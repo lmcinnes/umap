@@ -2437,66 +2437,69 @@ def _l9_table_key(
 # cores take fewer chunks, large enough that claims are rare.
 _L9_SOURCE_CHUNK = 64
 
-# Per-edge record of the radial-table kernel: the target vertex and the
-# firing rate r = 1 / epochs_per_sample in (0, 1], as the 31-bit fixed-point
-# r31 = ceil(r 2^31) (so r = 1 is representable; rounding up keeps edges whose
-# firings fall exactly on an epoch, such as epochs_per_sample = 2.5, on time). The schedule is a function
-# of the epoch alone (see _l9_firing and _l9_negatives_for_firing), so the
-# records are read-only: 8 bytes per edge, 16 edges per 128-byte line.
-L9_EDGE_DTYPE = np.dtype([("to", np.int32), ("r31", np.uint32)], align=True)
-_L9_EDGE_TYPE = numba.from_dtype(L9_EDGE_DTYPE)
-_L9_RATE_ONE = np.uint64(1 << 31)
-_L9_RATE_MASK = np.uint64((1 << 31) - 1)
+# Firing rates of the radial-table kernel's edges, in CSR order next to
+# csr_indices (which gives each edge's target). An edge's rate is
+# r = 1 / epochs_per_sample in (0, 1], the expected firings per epoch, stored
+# as uint32 fixed point with _L9_RATE_ONE (2^31) meaning one firing every
+# epoch: ceil(r 2^31), so r = 1 is representable, and rounding up keeps edges
+# whose firings fall exactly on an epoch (epochs_per_sample = 2.5, say) on
+# time. The schedule is a function of the epoch alone (see _l9_fires and
+# _l9_negatives_for_firing), so the rates are read-only; the firing pass
+# reads 4 bytes per edge.
+_L9_RATE_BITS = 31
+_L9_RATE_ONE = np.uint64(1 << _L9_RATE_BITS)
+_L9_RATE_MASK = np.uint64((1 << _L9_RATE_BITS) - 1)
 
 
 @numba.njit(parallel=True, cache=True)
-def _l9_fill_edges(csr_indices, epochs_per_sample, edges):
-    for k in numba.prange(csr_indices.shape[0]):
-        edges[k].to = csr_indices[k]
+def _l9_fill_firing_rates(epochs_per_sample, firing_rates):
+    for k in numba.prange(epochs_per_sample.shape[0]):
         eps = epochs_per_sample[k]
         # epochs_per_sample >= 1 (at most one firing per epoch); edges that
         # never fire are marked by a non-positive value.
         if eps <= 0.0:
-            edges[k].r31 = np.uint32(0)
+            firing_rates[k] = np.uint32(0)
         else:
-            edges[k].r31 = np.uint32(np.ceil(min(1.0, 1.0 / eps) * 2147483648.0))
+            firing_rates[k] = np.uint32(np.ceil(min(1.0, 1.0 / eps) * 2147483648.0))
 
 
-def _l9_edges(csr_indices, epochs_per_sample):
-    """Read-only (to, r31) edge records for the radial-table kernel."""
-    edges = np.empty(csr_indices.shape[0], dtype=L9_EDGE_DTYPE)
-    _l9_fill_edges(
-        np.ascontiguousarray(csr_indices), np.ascontiguousarray(epochs_per_sample), edges
-    )
-    return edges
+def _l9_firing_rates(epochs_per_sample):
+    """Fixed-point firing rates (see _L9_RATE_ONE) of the radial-table kernel."""
+    firing_rates = np.empty(epochs_per_sample.shape[0], dtype=np.uint32)
+    _l9_fill_firing_rates(np.ascontiguousarray(epochs_per_sample), firing_rates)
+    return firing_rates
 
 
 @numba.njit(inline="always")
-def _l9_fires(r31, n):
-    """Whether an edge of fixed-point rate ``r31`` fires in epoch ``n`` >= 1.
+def _l9_fires(firing_rate, n):
+    """Whether an edge of fixed-point ``firing_rate`` fires in epoch ``n`` >= 1.
 
     An edge of rate r has fired floor(n r) times by the end of epoch n, so it
     fires in epoch n exactly when that count steps up, i.e. when the
-    fractional part of n r is below r: with r = r31 / 2^31, when
-    (n r31 mod 2^31) < r31. One integer multiply, no floating point. This
-    matches the epoch_of_next_sample <= n schedule (next sample at
-    k * epochs_per_sample) up to rounding at exact boundaries.
+    fractional part of n r is below r: with r = firing_rate / 2^31, when
+    (n firing_rate mod 2^31) < firing_rate. One integer multiply, no floating
+    point. This matches the epoch_of_next_sample <= n schedule (next sample
+    at k * epochs_per_sample) up to rounding at exact boundaries.
     """
-    return ((np.uint64(n) * np.uint64(r31)) & _L9_RATE_MASK) < np.uint64(r31)
+    return ((np.uint64(n) * np.uint64(firing_rate)) & _L9_RATE_MASK) < np.uint64(
+        firing_rate
+    )
 
 
 @numba.njit(inline="always")
-def _l9_fired_count(r31, n):
+def _l9_fired_count(firing_rate, n):
     """floor(n r): the firing count of an edge that fires in epoch ``n``."""
-    return np.int64((np.uint64(n) * np.uint64(r31)) >> np.uint64(31))
+    return np.int64(
+        (np.uint64(n) * np.uint64(firing_rate)) >> np.uint64(_L9_RATE_BITS)
+    )
 
 
 @numba.njit(inline="always")
-def _l9_firing(r31, n):
+def _l9_firing(firing_rate, n):
     """Firing count if the edge fires in epoch ``n``, else 0."""
-    if n < 1 or not _l9_fires(r31, n):
+    if n < 1 or not _l9_fires(firing_rate, n):
         return 0
-    return _l9_fired_count(r31, n)
+    return _l9_fired_count(firing_rate, n)
 
 
 @numba.njit(inline="always")
@@ -2520,29 +2523,27 @@ def _l9_negatives_for_firing(fired, negatives_per_firing):
 
 
 @numba.njit(inline="always")
-def _l9_row_contains(edges, start, end, value):
-    """Whether the sorted ``to`` fields of edges[start:end] contain value."""
+def _l9_row_contains(csr_indices, start, end, value):
+    """Whether the sorted csr_indices[start:end] contain value."""
     low = start
     high = end
     while low < high:
         middle = (low + high) >> 1
-        if edges[middle].to < value:
+        if csr_indices[middle] < value:
             low = middle + 1
         else:
             high = middle
-    return low < end and edges[low].to == value
+    return low < end and csr_indices[low] == value
 
 
 def _stateful_schedule_at(epochs_per_sample, negative_sample_rate, n):
     """The stateful per-edge schedule arrays equivalent to the l9 kernel's
     stateless schedule at the start of epoch ``n`` (for the non-table
     fallback kernel)."""
-    r31 = np.where(
-        epochs_per_sample > 0.0,
-        np.ceil(np.minimum(1.0, 1.0 / np.maximum(epochs_per_sample, 1e-300)) * 2.0**31),
-        0.0,
-    ).astype(np.uint64)
-    fired = ((np.uint64(max(n - 1, 0)) * r31) >> np.uint64(31)).astype(np.float64)
+    firing_rates = _l9_firing_rates(epochs_per_sample).astype(np.uint64)
+    fired = (
+        (np.uint64(max(n - 1, 0)) * firing_rates) >> np.uint64(_L9_RATE_BITS)
+    ).astype(np.float64)
     epochs_per_negative_sample = epochs_per_sample / negative_sample_rate * 1.5
     negatives_per_firing = negative_sample_rate / 1.5
     drawn = np.maximum(0.0, np.floor(fired * negatives_per_firing) - 1.0)
@@ -2611,7 +2612,8 @@ def _l9_resolve_source(
     from_node,
     tail_embedding,
     csr_indptr,
-    edges,
+    csr_indices,
+    firing_rates,
     negatives_per_firing,
     n,
     to_node_order,
@@ -2656,16 +2658,16 @@ def _l9_resolve_source(
     if n >= 1:
         for raw_index in range(edge_start, edge_end):
             fired_edges[n_fired] = raw_index
-            n_fired += _l9_fires(edges[raw_index].r31, n)
+            n_fired += _l9_fires(firing_rates[raw_index], n)
 
     total = 0
     for j in range(n_fired):
         raw_index = fired_edges[j]
-        row = edges[raw_index].to
+        row = csr_indices[raw_index]
         positive_rows[j] = row
         _prefetch_row(tail_embedding, row)
         total += _l9_negatives_for_firing(
-            _l9_fired_count(edges[raw_index].r31, n), negatives_per_firing
+            _l9_fired_count(firing_rates[raw_index], n), negatives_per_firing
         )
 
     if hash_negatives:
@@ -2696,7 +2698,7 @@ def _l9_resolve_source(
                 node = to_node_order[row]
             if not transform_mode and node == from_node:
                 keep = False
-            elif _l9_row_contains(edges, edge_start, edge_end, node):
+            elif _l9_row_contains(csr_indices, edge_start, edge_end, node):
                 keep = False
         n_neg += keep
     return n_fired, n_neg
@@ -2789,7 +2791,8 @@ _I4_1D = numba.types.int32[::1]
         _F4_2D,  # head_embedding
         _F4_2D,  # tail_embedding
         _I4_1D,  # csr_indptr
-        _L9_EDGE_TYPE[::1],  # edges
+        _I4_1D,  # csr_indices
+        numba.types.uint32[::1],  # firing_rates
         numba.types.int64,  # n_vertices
         numba.types.float64,  # a
         numba.types.float64,  # b
@@ -2822,7 +2825,8 @@ def _l9_single_epoch_adam(
     head_embedding,
     tail_embedding,
     csr_indptr,
-    edges,
+    csr_indices,
+    firing_rates,
     n_vertices,
     a,
     b,
@@ -2849,7 +2853,8 @@ def _l9_single_epoch_adam(
 ):
     """One Adam epoch of the radial-table (l9) kernel.
 
-    ``edges`` holds the (to, rate) records of ``_l9_edges`` in CSR order; the
+    ``firing_rates`` holds the edges' fixed-point rates from
+    ``_l9_firing_rates``, in the order of ``csr_indices`` (rows sorted); the
     sampling schedule depends only on them and the epoch ``n``, so nothing
     per edge is written. ``negatives_per_firing`` is the mean number of
     negative samples per positive one (negative_sample_rate / 1.5).
@@ -2918,7 +2923,8 @@ def _l9_single_epoch_adam(
                         from_node,
                         tail_embedding,
                         csr_indptr,
-                        edges,
+                        csr_indices,
+                        firing_rates,
                         negatives_per_firing,
                         n,
                         to_node_order,
@@ -3215,7 +3221,7 @@ def optimize_layout_euclidean(
         and csr_indices is not None
     )
     if stateless_schedule:
-        l9_edges = _l9_edges(csr_indices, epochs_per_sample)
+        l9_firing_rates = _l9_firing_rates(epochs_per_sample)
         epochs_per_negative_sample = None
         epoch_of_next_negative_sample = None
         epoch_of_next_sample = None
@@ -3608,7 +3614,8 @@ def optimize_layout_euclidean(
                         head_embedding,
                         tail_embedding,
                         np.asarray(csr_indptr, dtype=np.int32),
-                        l9_edges,
+                        np.ascontiguousarray(csr_indices, dtype=np.int32),
+                        l9_firing_rates,
                         n_vertices,
                         float(a),
                         float(b_schedule[n]),

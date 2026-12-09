@@ -12,7 +12,7 @@ def traced_layout(monkeypatch):
     epoch, make = layouts._l9_single_epoch_adam, layouts._l9_make_table
 
     def traced_epoch(*args, **kwargs):
-        calls.append(int(args[11]))
+        calls.append(int(args[12]))
         return epoch(*args, **kwargs)
 
     def traced_make(*args, **kwargs):
@@ -153,7 +153,8 @@ def _random_l9_graph(rng, n, k, dim):
     ).astype(np.int32).ravel()
     indptr = np.arange(0, n * k + 1, k, dtype=np.int32)
     epochs_per_sample = rng.uniform(1.0, 3.0, n * k)
-    return embedding, indptr, layouts._l9_edges(indices, epochs_per_sample)
+    # The kernel's view of the graph: targets and fixed-point firing rates.
+    return embedding, indptr, (indices, layouts._l9_firing_rates(epochs_per_sample))
 
 
 def _l9_epochs(embedding, indptr, edges, n_epochs, n_workers, table, *,
@@ -175,7 +176,7 @@ def _l9_epochs(embedding, indptr, edges, n_epochs, n_workers, table, *,
                 positions = np.empty_like(e)
                 layouts._gather_rows(e, to_order, positions)
         layouts._l9_single_epoch_adam(
-            e, e, indptr, edges, n, 1.577, 0.895, 1.0, dim, 1.0, 5 / 1.5, epoch,
+            e, e, indptr, *edges, n, 1.577, 0.895, 1.0, dim, 1.0, 5 / 1.5, epoch,
             updates, adam_m, adam_v, 0.9, 0.99, to_order, source_ranks,
             n if selection_range is None else selection_range, -1.0, exclude, table,
             layouts._l9_make_attraction_table(1.577, 0.895), n_workers, hash_key,
@@ -277,14 +278,14 @@ def test_l9_stateless_schedule_matches_stateful():
     epochs_per_sample = np.concatenate(
         [np.ones(50), rng.uniform(1.0, 200.0, 4000), [2.0, 3.0, 4.0, 1.5, 2.5]]
     )
-    edges = layouts._l9_edges(np.zeros(epochs_per_sample.shape[0], np.int32), epochs_per_sample)
+    firing_rates = layouts._l9_firing_rates(epochs_per_sample)
     n_epochs = 200
     fired, negatives = _stateful_replay(epochs_per_sample, n_epochs)
     stateless_fired = np.zeros_like(fired)
     stateless_negatives = np.zeros_like(negatives)
     for n in range(n_epochs):
-        for k in range(edges.shape[0]):
-            count = layouts._l9_firing(edges[k]["r31"], n)
+        for k in range(firing_rates.shape[0]):
+            count = layouts._l9_firing(firing_rates[k], n)
             if count:
                 stateless_fired[n, k] = True
                 stateless_negatives[k] += layouts._l9_negatives_for_firing(count, 5 / 1.5)
@@ -299,12 +300,12 @@ def test_l9_stateless_schedule_matches_stateful():
 def test_l9_stateful_schedule_at_agrees_with_firing():
     rng = np.random.RandomState(8)
     epochs_per_sample = rng.uniform(1.0, 50.0, 3000)
-    edges = layouts._l9_edges(np.zeros(3000, np.int32), epochs_per_sample)
+    firing_rates = layouts._l9_firing_rates(epochs_per_sample)
     for n in (0, 1, 7, 50, 123):
         _, _, next_sample = layouts._stateful_schedule_at(epochs_per_sample, 5.0, n)
         due = next_sample <= n
         fires = np.array(
-            [layouts._l9_firing(r, n) > 0 for r in edges["r31"]]
+            [layouts._l9_firing(r, n) > 0 for r in firing_rates]
         )
         assert np.mean(due != fires) < 1e-3
 
@@ -339,14 +340,15 @@ def _reference_source_gradient(
     """Plain-Python statement of the l9 sampling and forces for one source."""
     dim = embedding.shape[1]
     lo, hi = indptr[source], indptr[source + 1]
-    row_targets = set(int(t) for t in edges["to"][lo:hi])
+    indices, firing_rates = edges
+    row_targets = set(int(t) for t in indices[lo:hi])
     positives, total = [], 0
     for e in range(lo, hi):
-        r31 = int(edges[e]["r31"])
-        if epoch < 1 or (epoch * r31) % (1 << 31) >= r31:
+        rate = int(firing_rates[e])
+        if epoch < 1 or (epoch * rate) % (1 << 31) >= rate:
             continue
-        positives.append(int(edges[e]["to"]))
-        total += layouts._l9_negatives_for_firing((epoch * r31) >> 31, rate_ratio)
+        positives.append(int(indices[e]))
+        total += layouts._l9_negatives_for_firing((epoch * rate) >> 31, rate_ratio)
     if hash_negatives:
         start, span = 0, n
     else:
@@ -412,7 +414,7 @@ def test_l9_source_matches_reference(dim, exclude, mode):
         updates = np.zeros((n, dim), dtype=np.float32)
         for source in range(0, n, 7):
             n_pos, n_neg = layouts._l9_resolve_source(
-                source, embedding, indptr, edges, rate_ratio, epoch, order, ranks,
+                source, embedding, indptr, *edges, rate_ratio, epoch, order, ranks,
                 selection_range, False, exclude, hash_negatives, key,
                 negative_positions, use_window, fired_edges, positive_rows,
                 negative_rows,
