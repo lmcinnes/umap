@@ -334,7 +334,7 @@ def _optimize_layout_euclidean_single_epoch(
 
 
 @numba.njit(cache=True)
-def _l9_make_table(a, b, gamma, scale, bits=7):
+def _make_repulsion_table(a, b, gamma, scale, bits=7):
     bins = 1 << bits
     table = np.empty(60 * (bins + 1), np.float64)
     for exponent in range(87, 147):
@@ -353,7 +353,7 @@ def _l9_make_table(a, b, gamma, scale, bits=7):
 
 
 @numba.njit(inline="always")
-def _l9_lookup(t, table, bits=7):
+def _repulsion_table_lookup(t, table, bits=7):
     rawbits = np.float32(t).view(np.uint32)
     exponent = (rawbits >> np.uint32(23)) & np.uint32(255)
     if exponent < 87 or exponent >= 147:
@@ -367,25 +367,25 @@ def _l9_lookup(t, table, bits=7):
 
 
 # Empty radial table: tells a kernel to compute repulsion directly.
-_L9_NO_TABLE = np.zeros(0, dtype=np.float64)
+_NO_REPULSION_TABLE = np.zeros(0, dtype=np.float64)
 
 # Attractive radial table: the coefficient -2ab t^(b-1) / (1 + a t^b) of a
 # positive edge at squared distance t, replacing a pow per edge. Graph
 # neighbours sit close: on fmnistX 2M, 99.99% of active edges have
 # 2^-24 <= t < 2^7. The table covers 2^-30 <= t < 2^10 with 2^7 float32 bins
 # per octave (21 KB, L1-resident); outside it the coefficient is computed.
-_L9_ATTRACTION_BITS = 7
-_L9_ATTRACTION_EXPONENT_LOW = 97
-_L9_ATTRACTION_EXPONENT_HIGH = 137
+_ATTRACTION_TABLE_BITS = 7
+_ATTRACTION_TABLE_EXPONENT_LOW = 97
+_ATTRACTION_TABLE_EXPONENT_HIGH = 137
 
 
 @numba.njit(cache=True)
-def _l9_make_attraction_table(a, b):
-    bins = 1 << _L9_ATTRACTION_BITS
-    n_octaves = _L9_ATTRACTION_EXPONENT_HIGH - _L9_ATTRACTION_EXPONENT_LOW
+def _make_attraction_table(a, b):
+    bins = 1 << _ATTRACTION_TABLE_BITS
+    n_octaves = _ATTRACTION_TABLE_EXPONENT_HIGH - _ATTRACTION_TABLE_EXPONENT_LOW
     table = np.empty(n_octaves * (bins + 1), np.float32)
     for octave in range(n_octaves):
-        power = 2.0 ** (octave + _L9_ATTRACTION_EXPONENT_LOW - 127)
+        power = 2.0 ** (octave + _ATTRACTION_TABLE_EXPONENT_LOW - 127)
         for k in range(bins + 1):
             t = power * (1.0 + k / bins)
             table[octave * (bins + 1) + k] = (
@@ -395,19 +395,19 @@ def _l9_make_attraction_table(a, b):
 
 
 @numba.njit(inline="always")
-def _l9_attraction_lookup(t, table):
+def _attraction_table_lookup(t, table):
     """Interpolated attractive coefficient, or 1.0 (never a valid value, all
     are negative) when ``t`` is outside the table."""
     rawbits = np.float32(t).view(np.uint32)
     exponent = (rawbits >> np.uint32(23)) & np.uint32(255)
-    if exponent < _L9_ATTRACTION_EXPONENT_LOW or exponent >= _L9_ATTRACTION_EXPONENT_HIGH:
+    if exponent < _ATTRACTION_TABLE_EXPONENT_LOW or exponent >= _ATTRACTION_TABLE_EXPONENT_HIGH:
         return np.float32(1.0)
     mantissa = rawbits & np.uint32(0x7FFFFF)
-    shift = 23 - _L9_ATTRACTION_BITS
+    shift = 23 - _ATTRACTION_TABLE_BITS
     k = mantissa >> np.uint32(shift)
     frac = np.float32((mantissa & np.uint32((1 << shift) - 1)) * (1.0 / (1 << shift)))
-    offset = (int(exponent) - _L9_ATTRACTION_EXPONENT_LOW) * (
-        (1 << _L9_ATTRACTION_BITS) + 1
+    offset = (int(exponent) - _ATTRACTION_TABLE_EXPONENT_LOW) * (
+        (1 << _ATTRACTION_TABLE_BITS) + 1
     ) + int(k)
     return table[offset] + frac * (table[offset + 1] - table[offset])
 
@@ -451,7 +451,7 @@ def optimize_layout_euclidean_single_epoch_momentum(
     negative_selection_range=200_000,
     negative_sample_scale=-1.0,
     exclude_graph_neighbors=False,
-    radial_table=_L9_NO_TABLE,
+    radial_table=_NO_REPULSION_TABLE,
 ):
     use_radial_table = radial_table.shape[0] > 0
     n_from_vertices = csr_indptr.shape[0] - 1
@@ -520,7 +520,7 @@ def optimize_layout_euclidean_single_epoch_momentum(
                         dist_squared = rdist(current, other)
 
                         if dist_squared > 0.0 and use_radial_table:
-                            coeff = _l9_lookup(dist_squared, radial_table, 9)
+                            coeff = _repulsion_table_lookup(dist_squared, radial_table, 9)
                             if coeff >= 0.0:
                                 for d in range(dim):
                                     updates[from_node, d] += (
@@ -2407,7 +2407,7 @@ def rcm_vertex_order(csr_indptr, csr_indices):
     )
 
 
-def _l9_table_key(
+def _repulsion_table_key(
     a, b, gamma, negative_sample_scale, negative_selection_range, n_vertices
 ):
     """Return the radial-table key for an epoch, or None when ineligible.
@@ -2435,24 +2435,24 @@ def _l9_table_key(
 
 # Sources claimed per atomic grab. Small enough that slower (efficiency)
 # cores take fewer chunks, large enough that claims are rare.
-_L9_SOURCE_CHUNK = 64
+_ADAM_SOURCE_CHUNK = 64
 
 # Firing rates of the radial-table kernel's edges, in CSR order next to
 # csr_indices (which gives each edge's target). An edge's rate is
 # r = 1 / epochs_per_sample in (0, 1], the expected firings per epoch, stored
-# as uint32 fixed point with _L9_RATE_ONE (2^31) meaning one firing every
+# as uint32 fixed point with _FIRING_RATE_ONE (2^31) meaning one firing every
 # epoch: ceil(r 2^31), so r = 1 is representable, and rounding up keeps edges
 # whose firings fall exactly on an epoch (epochs_per_sample = 2.5, say) on
-# time. The schedule is a function of the epoch alone (see _l9_fires and
-# _l9_negatives_for_firing), so the rates are read-only; the firing pass
+# time. The schedule is a function of the epoch alone (see _edge_fires and
+# _negatives_for_firing), so the rates are read-only; the firing pass
 # reads 4 bytes per edge.
-_L9_RATE_BITS = 31
-_L9_RATE_ONE = np.uint64(1 << _L9_RATE_BITS)
-_L9_RATE_MASK = np.uint64((1 << _L9_RATE_BITS) - 1)
+_FIRING_RATE_BITS = 31
+_FIRING_RATE_ONE = np.uint64(1 << _FIRING_RATE_BITS)
+_FIRING_RATE_MASK = np.uint64((1 << _FIRING_RATE_BITS) - 1)
 
 
 @numba.njit(parallel=True, cache=True)
-def _l9_fill_firing_rates(epochs_per_sample, firing_rates):
+def _fill_firing_rates(epochs_per_sample, firing_rates):
     for k in numba.prange(epochs_per_sample.shape[0]):
         eps = epochs_per_sample[k]
         # epochs_per_sample >= 1 (at most one firing per epoch); edges that
@@ -2463,15 +2463,15 @@ def _l9_fill_firing_rates(epochs_per_sample, firing_rates):
             firing_rates[k] = np.uint32(np.ceil(min(1.0, 1.0 / eps) * 2147483648.0))
 
 
-def _l9_firing_rates(epochs_per_sample):
-    """Fixed-point firing rates (see _L9_RATE_ONE) of the radial-table kernel."""
+def _edge_firing_rates(epochs_per_sample):
+    """Fixed-point firing rates (see _FIRING_RATE_ONE) of the radial-table kernel."""
     firing_rates = np.empty(epochs_per_sample.shape[0], dtype=np.uint32)
-    _l9_fill_firing_rates(np.ascontiguousarray(epochs_per_sample), firing_rates)
+    _fill_firing_rates(np.ascontiguousarray(epochs_per_sample), firing_rates)
     return firing_rates
 
 
 @numba.njit(inline="always")
-def _l9_fires(firing_rate, n):
+def _edge_fires(firing_rate, n):
     """Whether an edge of fixed-point ``firing_rate`` fires in epoch ``n`` >= 1.
 
     An edge of rate r has fired floor(n r) times by the end of epoch n, so it
@@ -2481,29 +2481,29 @@ def _l9_fires(firing_rate, n):
     point. This matches the epoch_of_next_sample <= n schedule (next sample
     at k * epochs_per_sample) up to rounding at exact boundaries.
     """
-    return ((np.uint64(n) * np.uint64(firing_rate)) & _L9_RATE_MASK) < np.uint64(
+    return ((np.uint64(n) * np.uint64(firing_rate)) & _FIRING_RATE_MASK) < np.uint64(
         firing_rate
     )
 
 
 @numba.njit(inline="always")
-def _l9_fired_count(firing_rate, n):
+def _edge_fired_count(firing_rate, n):
     """floor(n r): the firing count of an edge that fires in epoch ``n``."""
     return np.int64(
-        (np.uint64(n) * np.uint64(firing_rate)) >> np.uint64(_L9_RATE_BITS)
+        (np.uint64(n) * np.uint64(firing_rate)) >> np.uint64(_FIRING_RATE_BITS)
     )
 
 
 @numba.njit(inline="always")
-def _l9_firing(firing_rate, n):
+def _edge_firing(firing_rate, n):
     """Firing count if the edge fires in epoch ``n``, else 0."""
-    if n < 1 or not _l9_fires(firing_rate, n):
+    if n < 1 or not _edge_fires(firing_rate, n):
         return 0
-    return _l9_fired_count(firing_rate, n)
+    return _edge_fired_count(firing_rate, n)
 
 
 @numba.njit(inline="always")
-def _l9_negatives_for_firing(fired, negatives_per_firing):
+def _negatives_for_firing(fired, negatives_per_firing):
     """Negative samples drawn at an edge's ``fired``-th firing.
 
     The stateful schedule draws, at each firing, every negative sample due
@@ -2523,7 +2523,7 @@ def _l9_negatives_for_firing(fired, negatives_per_firing):
 
 
 @numba.njit(inline="always")
-def _l9_row_contains(csr_indices, start, end, value):
+def _csr_row_contains(csr_indices, start, end, value):
     """Whether the sorted csr_indices[start:end] contain value."""
     low = start
     high = end
@@ -2537,12 +2537,12 @@ def _l9_row_contains(csr_indices, start, end, value):
 
 
 def _stateful_schedule_at(epochs_per_sample, negative_sample_rate, n):
-    """The stateful per-edge schedule arrays equivalent to the l9 kernel's
+    """The stateful per-edge schedule arrays equivalent to the radial-table kernel's
     stateless schedule at the start of epoch ``n`` (for the non-table
     fallback kernel)."""
-    firing_rates = _l9_firing_rates(epochs_per_sample).astype(np.uint64)
+    firing_rates = _edge_firing_rates(epochs_per_sample).astype(np.uint64)
     fired = (
-        (np.uint64(max(n - 1, 0)) * firing_rates) >> np.uint64(_L9_RATE_BITS)
+        (np.uint64(max(n - 1, 0)) * firing_rates) >> np.uint64(_FIRING_RATE_BITS)
     ).astype(np.float64)
     epochs_per_negative_sample = epochs_per_sample / negative_sample_rate * 1.5
     negatives_per_firing = negative_sample_rate / 1.5
@@ -2557,11 +2557,11 @@ def _stateful_schedule_at(epochs_per_sample, negative_sample_rate, n):
 
 
 @numba.njit(fastmath=FASTMATH_FLAGS, inline="always")
-def _l9_attraction(dist_squared, a, b, attraction, attraction_table):
+def _attraction_coefficient(dist_squared, a, b, attraction, attraction_table):
     """Attractive coefficient -2ab d^(2(b-1)) / (1 + a d^(2b)) (0 at d = 0),
     from ``attraction_table`` where it covers ``dist_squared``."""
     if attraction_table.shape[0] > 0:
-        coeff = _l9_attraction_lookup(dist_squared, attraction_table)
+        coeff = _attraction_table_lookup(dist_squared, attraction_table)
         if coeff <= 0.0:
             return coeff
     if dist_squared > 0.0:
@@ -2572,10 +2572,10 @@ def _l9_attraction(dist_squared, a, b, attraction, attraction_table):
 
 
 @numba.njit(fastmath=FASTMATH_FLAGS, inline="always")
-def _l9_repulsion(dist_squared, radial_table, scaling, gamma, a, b):
+def _repulsion_coefficient(dist_squared, radial_table, scaling, gamma, a, b):
     """Repulsive coefficient from the radial table, computed directly outside
     its range (0 at d = 0)."""
-    coeff = _l9_lookup(dist_squared, radial_table, 9)
+    coeff = _repulsion_table_lookup(dist_squared, radial_table, 9)
     if coeff >= 0.0:
         return coeff
     if dist_squared > 0.0:
@@ -2590,8 +2590,8 @@ def _l9_repulsion(dist_squared, radial_table, scaling, gamma, a, b):
 # Weyl step for negative-sample rows: 2^32 / golden ratio. Successive
 # multiples are as evenly spread over [0, 2^32) as any sequence can be, so a
 # source's negatives cover its window evenly without a random draw each.
-_L9_WEYL_STEP = np.uint64(0x9E3779B9)
-_L9_LOW32 = np.uint64(0xFFFFFFFF)
+_WEYL_STEP = np.uint64(0x9E3779B9)
+_LOW_32_BITS = np.uint64(0xFFFFFFFF)
 
 
 @numba.njit(
@@ -2608,7 +2608,7 @@ _L9_LOW32 = np.uint64(0xFFFFFFFF)
         "x": numba.types.uint64,
     },
 )
-def _l9_resolve_source(
+def _resolve_source_samples(
     from_node,
     tail_embedding,
     csr_indptr,
@@ -2631,13 +2631,13 @@ def _l9_resolve_source(
 ):
     """Resolve a source's samples for epoch ``n`` to rows, prefetching each.
 
-    1. Compact the firing edges (``_l9_fires``): every edge index is stored
+    1. Compact the firing edges (``_edge_fires``): every edge index is stored
        and the count advances only if it fires. Whether an edge fires is
        close to random (about a third do); branching on it cost about 20 ns
        per firing edge in mispredictions.
     2. Each firing edge's target goes to ``positive_rows``. The source then
-       draws sum over its firings of ``_l9_negatives_for_firing`` negative
-       samples from one Weyl sequence: x advances by ``_L9_WEYL_STEP``
+       draws sum over its firings of ``_negatives_for_firing`` negative
+       samples from one Weyl sequence: x advances by ``_WEYL_STEP``
        (mod 2^32) per sample from a start hashed from (``hash_key``, source,
        epoch), and the sample is the (x / 2^32) quantile of its window. When
        ``hash_negatives`` the window is the whole reference embedding;
@@ -2648,7 +2648,7 @@ def _l9_resolve_source(
 
     Rows depend only on the schedule and the projection order, never on
     positions, so the caller resolves the next source while computing this
-    one's forces (``_l9_source_forces``), giving the prefetches lead time.
+    one's forces (``_source_forces``), giving the prefetches lead time.
     Returns (number of positive rows, number of negative rows).
     """
     n_vertices = tail_embedding.shape[0]
@@ -2658,7 +2658,7 @@ def _l9_resolve_source(
     if n >= 1:
         for raw_index in range(edge_start, edge_end):
             fired_edges[n_fired] = raw_index
-            n_fired += _l9_fires(firing_rates[raw_index], n)
+            n_fired += _edge_fires(firing_rates[raw_index], n)
 
     total = 0
     for j in range(n_fired):
@@ -2666,8 +2666,8 @@ def _l9_resolve_source(
         row = csr_indices[raw_index]
         positive_rows[j] = row
         _prefetch_row(tail_embedding, row)
-        total += _l9_negatives_for_firing(
-            _l9_fired_count(firing_rates[raw_index], n), negatives_per_firing
+        total += _negatives_for_firing(
+            _edge_fired_count(firing_rates[raw_index], n), negatives_per_firing
         )
 
     if hash_negatives:
@@ -2685,7 +2685,7 @@ def _l9_resolve_source(
     )
     n_neg = 0
     for p in range(total):
-        x = (x + _L9_WEYL_STEP) & _L9_LOW32
+        x = (x + _WEYL_STEP) & _LOW_32_BITS
         row = range_start + np.intp((x * span) >> np.uint64(32))
         if not hash_negatives and not use_window:
             row = to_node_order[row]
@@ -2698,7 +2698,7 @@ def _l9_resolve_source(
                 node = to_node_order[row]
             if not transform_mode and node == from_node:
                 keep = False
-            elif _l9_row_contains(csr_indices, edge_start, edge_end, node):
+            elif _csr_row_contains(csr_indices, edge_start, edge_end, node):
                 keep = False
         n_neg += keep
     return n_fired, n_neg
@@ -2718,7 +2718,7 @@ def _l9_resolve_source(
         "grad_coeff": numba.types.float32,
     },
 )
-def _l9_source_forces(
+def _source_forces(
     from_node,
     head_embedding,
     tail_embedding,
@@ -2748,7 +2748,7 @@ def _l9_source_forces(
             row = positive_rows[j]
             d0 = c0 - tail_embedding[row, 0]
             d1 = c1 - tail_embedding[row, 1]
-            grad_coeff = _l9_attraction(
+            grad_coeff = _attraction_coefficient(
                 d0 * d0 + d1 * d1, a, b, attraction, attraction_table
             )
             u0 += grad_coeff * d0
@@ -2757,7 +2757,7 @@ def _l9_source_forces(
             row = negative_rows[j]
             d0 = c0 - negative_positions[row, 0]
             d1 = c1 - negative_positions[row, 1]
-            grad_coeff = _l9_repulsion(
+            grad_coeff = _repulsion_coefficient(
                 d0 * d0 + d1 * d1, radial_table, negative_sample_scaling, gamma, a, b
             )
             u0 += grad_coeff * d0
@@ -2768,14 +2768,14 @@ def _l9_source_forces(
     current = head_embedding[from_node]
     for j in range(n_pos):
         other = tail_embedding[positive_rows[j]]
-        grad_coeff = _l9_attraction(
+        grad_coeff = _attraction_coefficient(
             rdist(current, other), a, b, attraction, attraction_table
         )
         for d in range(dim):
             updates[from_node, d] += grad_coeff * (current[d] - other[d])
     for j in range(n_neg):
         other = negative_positions[negative_rows[j]]
-        grad_coeff = _l9_repulsion(
+        grad_coeff = _repulsion_coefficient(
             rdist(current, other), radial_table, negative_sample_scaling, gamma, a, b
         )
         for d in range(dim):
@@ -2821,7 +2821,7 @@ _I4_1D = numba.types.int32[::1]
     parallel=True,
     cache=True,
 )
-def _l9_single_epoch_adam(
+def _radial_table_adam_epoch(
     head_embedding,
     tail_embedding,
     csr_indptr,
@@ -2851,15 +2851,15 @@ def _l9_single_epoch_adam(
     negative_hash_key,
     window_positions,
 ):
-    """One Adam epoch of the radial-table (l9) kernel.
+    """One Adam epoch of the radial-table kernel.
 
     ``firing_rates`` holds the edges' fixed-point rates from
-    ``_l9_firing_rates``, in the order of ``csr_indices`` (rows sorted); the
+    ``_edge_firing_rates``, in the order of ``csr_indices`` (rows sorted); the
     sampling schedule depends only on them and the epoch ``n``, so nothing
     per edge is written. ``negatives_per_firing`` is the mean number of
     negative samples per positive one (negative_sample_rate / 1.5).
 
-    ``attraction_table`` comes from ``_l9_make_attraction_table(a, b)``; an
+    ``attraction_table`` comes from ``_make_attraction_table(a, b)``; an
     empty array computes every attractive coefficient directly.
 
     ``window_positions`` holds ``tail_embedding[to_node_order]`` (filled by
@@ -2904,10 +2904,10 @@ def _l9_single_epoch_adam(
         negative_rows = np.empty((2, capacity * slots), dtype=np.intp)
         counts = np.zeros((2, 2), dtype=np.intp)
         while True:
-            chunk_start = _atomic_fetch_add(next_chunk, _L9_SOURCE_CHUNK)
+            chunk_start = _atomic_fetch_add(next_chunk, _ADAM_SOURCE_CHUNK)
             if chunk_start >= n_from_vertices:
                 break
-            chunk_end = min(chunk_start + _L9_SOURCE_CHUNK, n_from_vertices)
+            chunk_end = min(chunk_start + _ADAM_SOURCE_CHUNK, n_from_vertices)
             largest = 0
             for from_node in range(chunk_start, chunk_end):
                 largest = max(largest, csr_indptr[from_node + 1] - csr_indptr[from_node])
@@ -2919,7 +2919,7 @@ def _l9_single_epoch_adam(
             for from_node in range(chunk_start, chunk_end + 1):
                 if from_node < chunk_end:
                     ahead = (from_node - chunk_start) & 1
-                    counts[ahead, 0], counts[ahead, 1] = _l9_resolve_source(
+                    counts[ahead, 0], counts[ahead, 1] = _resolve_source_samples(
                         from_node,
                         tail_embedding,
                         csr_indptr,
@@ -2942,7 +2942,7 @@ def _l9_single_epoch_adam(
                     )
                 if from_node > chunk_start:
                     current = (from_node - 1 - chunk_start) & 1
-                    _l9_source_forces(
+                    _source_forces(
                         from_node - 1,
                         head_embedding,
                         tail_embedding,
@@ -3008,7 +3008,7 @@ def optimize_layout_euclidean(
     exclude_graph_neighbors=False,
     negative_sample_scale_adaptation_samples=128,
     densmap=False,
-    _enable_l9=True,
+    _enable_radial_tables=True,
     _vertex_order=None,
 ):
     """Improve an embedding using stochastic gradient descent to minimize the
@@ -3165,7 +3165,7 @@ def optimize_layout_euclidean(
             exclude_graph_neighbors=exclude_graph_neighbors,
             negative_sample_scale_adaptation_samples=negative_sample_scale_adaptation_samples,
             densmap=densmap,
-            _enable_l9=_enable_l9,
+            _enable_radial_tables=_enable_radial_tables,
         )
         head_embedding[...] = permuted[inverse]
         if isinstance(result, list):
@@ -3216,12 +3216,12 @@ def optimize_layout_euclidean(
     stateless_schedule = (
         optimizer == "adam"
         and not densmap
-        and _enable_l9
+        and _enable_radial_tables
         and head_embedding.shape[0] > 1024
         and csr_indices is not None
     )
     if stateless_schedule:
-        l9_firing_rates = _l9_firing_rates(epochs_per_sample)
+        edge_firing_rates = _edge_firing_rates(epochs_per_sample)
         epochs_per_negative_sample = None
         epoch_of_next_negative_sample = None
         epoch_of_next_sample = None
@@ -3319,8 +3319,8 @@ def optimize_layout_euclidean(
             head_embedding, tail_embedding, random_state
         )
 
-    _l9_key = None
-    _l9_table = None
+    _table_key = None
+    _repulsion_table = None
     _new_key = None
     window_positions = np.zeros((0, dim), dtype=np.float32)
     negative_hash_key = (
@@ -3465,7 +3465,7 @@ def optimize_layout_euclidean(
                 )
             else:
                 _new_key = (
-                    _l9_table_key(
+                    _repulsion_table_key(
                         a,
                         b,
                         gamma_schedule[n],
@@ -3473,12 +3473,12 @@ def optimize_layout_euclidean(
                         negative_selection_range_schedule[n],
                         n_vertices,
                     )
-                    if _enable_l9
+                    if _enable_radial_tables
                     else None
                 )
-                if _new_key is not None and _l9_key != _new_key:
-                    _l9_table = _l9_make_table(*_new_key, 9)
-                    _l9_key = _new_key
+                if _new_key is not None and _table_key != _new_key:
+                    _repulsion_table = _make_repulsion_table(*_new_key, 9)
+                    _table_key = _new_key
                 optimize_layout_euclidean_single_epoch_momentum(
                     head_embedding,
                     tail_embedding,
@@ -3503,7 +3503,7 @@ def optimize_layout_euclidean(
                     negative_selection_range=negative_selection_range_schedule[n],
                     negative_sample_scale=resolved_negative_sample_scale,
                     exclude_graph_neighbors=exclude_graph_neighbors,
-                    radial_table=_l9_table if _new_key is not None else _L9_NO_TABLE,
+                    radial_table=_repulsion_table if _new_key is not None else _NO_REPULSION_TABLE,
                 )
             _finalize_update_buffer(updates, "momentum", momentum_schedule[n])
             random_state.shuffle(node_order)
@@ -3586,7 +3586,7 @@ def optimize_layout_euclidean(
                 )
             else:
                 _new_key = (
-                    _l9_table_key(
+                    _repulsion_table_key(
                         a,
                         b_schedule[n],
                         gamma_schedule[n],
@@ -3594,28 +3594,28 @@ def optimize_layout_euclidean(
                         negative_selection_range_schedule[n],
                         n_vertices,
                     )
-                    if _enable_l9
+                    if _enable_radial_tables
                     else None
                 )
                 if _new_key is not None:
-                    if _l9_key != _new_key:
-                        _l9_table = _l9_make_table(*_new_key, 9)
-                        _l9_attraction_table = _l9_make_attraction_table(
+                    if _table_key != _new_key:
+                        _repulsion_table = _make_repulsion_table(*_new_key, 9)
+                        _attraction_table = _make_attraction_table(
                             float(a), float(b_schedule[n])
                         )
-                        _l9_key = _new_key
+                        _table_key = _new_key
                     if negative_selection_range_schedule[n] < n_vertices:
                         if window_positions.shape[0] != tail_embedding.shape[0]:
                             window_positions = np.empty_like(tail_embedding)
                         _gather_rows(tail_embedding, to_node_order, window_positions)
                     elif window_positions.shape[0] != 0:
                         window_positions = np.zeros((0, dim), dtype=np.float32)
-                    _l9_single_epoch_adam(
+                    _radial_table_adam_epoch(
                         head_embedding,
                         tail_embedding,
                         np.asarray(csr_indptr, dtype=np.int32),
                         np.ascontiguousarray(csr_indices, dtype=np.int32),
-                        l9_firing_rates,
+                        edge_firing_rates,
                         n_vertices,
                         float(a),
                         float(b_schedule[n]),
@@ -3634,8 +3634,8 @@ def optimize_layout_euclidean(
                         int(negative_selection_range_schedule[n]),
                         float(resolved_negative_sample_scale),
                         bool(exclude_graph_neighbors),
-                        _l9_table,
-                        _l9_attraction_table,
+                        _repulsion_table,
+                        _attraction_table,
                         numba.get_num_threads(),
                         int(negative_hash_key),
                         window_positions,
