@@ -1747,7 +1747,8 @@ def _bucket_projection_order(tail_projection, head_projection, symmetric):
     average), so the order is exact between buckets and in index order within
     one. Returns the order, each source's rank (insertion rank of
     ``head_projection`` unless ``symmetric``), and the largest bucket size so
-    callers can reject a degenerate split. Serial: at this size thread
+    callers can reject a degenerate split. Serial: below
+    ``PARALLEL_PROJECTION_SORT_MIN_SIZE`` points thread
     wake-ups cost more than the work.
     """
     n_values = tail_projection.shape[0]
@@ -1803,6 +1804,137 @@ def _bucket_projection_order(tail_projection, head_projection, symmetric):
     return order, ranks, largest
 
 
+# Fine buckets per coarse bucket in the parallel projection sort, as a power
+# of two (64). Timings barely change between 2**4 and 2**12.
+_PROJECTION_FINE_PER_COARSE_SHIFT = 6
+# From this many points the projection is bucket-sorted in parallel. Each
+# parallel region costs about 0.17 ms however small the input, so the serial
+# sort wins below roughly 400k points (M2 Max, 12 threads: 2.0 vs 1.8 ms at
+# 500k, 4.3 vs 2.7 ms at 1M, 42 vs 17 ms at 7M).
+PARALLEL_PROJECTION_SORT_MIN_SIZE = 500_000
+
+
+@numba.njit(parallel=True, cache=True)
+def _parallel_bucket_projection_order(
+    tail_projection, head_projection, symmetric, n_chunks, shift
+):
+    """Parallel ``_bucket_projection_order`` with identical output.
+
+    Same buckets and the same stable order: points are first scattered into
+    coarse buckets (runs of ``2**_PROJECTION_FINE_PER_COARSE_SHIFT`` fine
+    buckets), chunk by chunk in index order, then each coarse bucket is
+    counting-sorted by fine bucket on its own.
+    """
+    n_values = tail_projection.shape[0]
+    n_chunks = max(1, min(n_chunks, n_values))
+    chunk_size = (n_values + n_chunks - 1) // n_chunks
+    lows = np.full(n_chunks, np.inf)
+    highs = np.full(n_chunks, -np.inf)
+    for chunk in numba.prange(n_chunks):
+        low = np.inf
+        high = -np.inf
+        for i in range(chunk * chunk_size, min(n_values, (chunk + 1) * chunk_size)):
+            low = min(low, tail_projection[i])
+            high = max(high, tail_projection[i])
+        lows[chunk] = low
+        highs[chunk] = high
+    low = np.inf
+    high = -np.inf
+    for chunk in range(n_chunks):
+        low = min(low, lows[chunk])
+        high = max(high, highs[chunk])
+    n_buckets = max(1, n_values // PROJECTION_POINTS_PER_BUCKET)
+    scale = 0.0
+    if high > low:
+        scale = n_buckets / (high - low)
+        if not np.isfinite(scale):
+            scale = 0.0
+
+    n_coarse = ((n_buckets - 1) >> shift) + 1
+    bucket_of = np.empty(n_values, dtype=np.int32)
+    counts = np.zeros((n_chunks, n_coarse + 1), dtype=np.int64)
+    for chunk in numba.prange(n_chunks):
+        for i in range(chunk * chunk_size, min(n_values, (chunk + 1) * chunk_size)):
+            offset = (tail_projection[i] - low) * scale
+            bucket = n_buckets - 1  # the maximum, or NaN
+            if offset >= 0.0 and offset < n_buckets:
+                bucket = np.int32(offset)
+            bucket_of[i] = bucket
+            counts[chunk, bucket >> shift] += 1
+
+    # coarse_start[b]: first position of coarse bucket b; counts becomes each
+    # chunk's write cursor within it.
+    coarse_start = np.zeros(n_coarse + 1, dtype=np.int64)
+    position = 0
+    for b in range(n_coarse):
+        coarse_start[b] = position
+        for chunk in range(n_chunks):
+            c = counts[chunk, b]
+            counts[chunk, b] = position
+            position += c
+    coarse_start[n_coarse] = position
+
+    # Stage each point with its bucket so the fine pass reads both in order
+    # instead of gathering bucket_of at random.
+    staged = np.empty(n_values, dtype=np.int32)
+    staged_bucket = np.empty(n_values, dtype=np.int32)
+    for chunk in numba.prange(n_chunks):
+        for i in range(chunk * chunk_size, min(n_values, (chunk + 1) * chunk_size)):
+            bucket = bucket_of[i]
+            b = bucket >> shift
+            position = counts[chunk, b]
+            staged[position] = i
+            staged_bucket[position] = bucket
+            counts[chunk, b] = position + 1
+
+    order = np.empty(n_values, dtype=np.int32)
+    starts = np.zeros(n_buckets + 1, dtype=np.int64)
+    if symmetric:
+        ranks = np.empty(n_values, dtype=np.int32)
+    else:
+        ranks = np.empty(head_projection.shape[0], dtype=np.int32)
+    largest_in = np.zeros(n_coarse, dtype=np.int64)
+    fine_per_coarse = 1 << shift
+    for b in numba.prange(n_coarse):
+        first_bucket = b << shift
+        fine_count = np.zeros(fine_per_coarse, dtype=np.int64)
+        for k in range(coarse_start[b], coarse_start[b + 1]):
+            fine_count[staged_bucket[k] - first_bucket] += 1
+        cursor = np.empty(fine_per_coarse, dtype=np.int64)
+        position = coarse_start[b]
+        largest = 0
+        for f in range(fine_per_coarse):
+            cursor[f] = position
+            if first_bucket + f < n_buckets:
+                starts[first_bucket + f] = position
+            largest = max(largest, fine_count[f])
+            position += fine_count[f]
+        largest_in[b] = largest
+        for k in range(coarse_start[b], coarse_start[b + 1]):
+            i = staged[k]
+            f = staged_bucket[k] - first_bucket
+            order[cursor[f]] = i
+            if symmetric:
+                ranks[i] = cursor[f]
+            cursor[f] += 1
+    starts[n_buckets] = n_values
+    largest = 0
+    for b in range(n_coarse):
+        largest = max(largest, largest_in[b])
+
+    if not symmetric:
+        for i in numba.prange(head_projection.shape[0]):
+            offset = (head_projection[i] - low) * scale
+            if offset < 0.0:
+                rank = 0
+            elif offset < n_buckets:
+                rank = starts[np.int32(offset)]
+            else:
+                rank = n_values - 1
+            ranks[i] = min(rank, n_values - 1)
+    return order, ranks, largest
+
+
 def _projection_order_and_source_ranks(head_embedding, tail_embedding, random_state):
     """Order references by a random projection and locate every source rank.
 
@@ -1811,8 +1943,10 @@ def _projection_order_and_source_ranks(head_embedding, tail_embedding, random_st
     so hard-negative windows are always indexed in the reference embedding.
 
     The order comes from a bucket counting sort, exact to within a few ranks,
-    which is all the hard-negative window needs. If outliers make the buckets
-    too coarse, an exact argsort is used instead.
+    which is all the hard-negative window needs: serial below
+    ``PARALLEL_PROJECTION_SORT_MIN_SIZE`` points, parallel (same result) from
+    there. If outliers make the buckets too coarse, an exact argsort is used
+    instead.
     """
     dim = head_embedding.shape[1]
     projection_direction = random_state.randn(dim)
@@ -1825,14 +1959,20 @@ def _projection_order_and_source_ranks(head_embedding, tail_embedding, random_st
             head_projection = tail_projection[:0]
         else:
             head_projection = np.dot(head_embedding, projection_direction)
-    to_node_order, source_ranks, largest_bucket = _bucket_projection_order(
-        tail_projection, head_projection, symmetric
-    )
+    n_threads = numba.get_num_threads()
+    if tail_projection.shape[0] >= PARALLEL_PROJECTION_SORT_MIN_SIZE and n_threads > 1:
+        to_node_order, source_ranks, largest_bucket = _parallel_bucket_projection_order(
+            tail_projection, head_projection, symmetric, n_threads,
+            _PROJECTION_FINE_PER_COARSE_SHIFT,
+        )
+    else:
+        to_node_order, source_ranks, largest_bucket = _bucket_projection_order(
+            tail_projection, head_projection, symmetric
+        )
     if largest_bucket <= PROJECTION_MAX_BUCKET:
         return to_node_order, source_ranks
 
     all_distinct = False
-    n_threads = numba.get_num_threads()
     if tail_projection.shape[0] >= PARALLEL_ARGSORT_MIN_SIZE and n_threads > 1:
         to_node_order, all_distinct = _parallel_argsort_if_distinct(
             tail_projection, n_threads

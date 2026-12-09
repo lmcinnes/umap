@@ -224,3 +224,39 @@ def test_l9_window_copy_matches_indirect_negatives(dim, exclude):
         results.append(e)
     assert not np.array_equal(results[0], embedding)
     np.testing.assert_array_equal(results[0], results[1])
+
+
+@pytest.mark.parametrize("kind", ["normal", "outliers", "ties", "nan"])
+@pytest.mark.parametrize("symmetric", [True, False])
+@pytest.mark.parametrize("n", [1, 37, 5000, 70000])
+def test_parallel_projection_sort_matches_serial(n, symmetric, kind):
+    rng = np.random.default_rng(n)
+    tail = rng.normal(size=n)
+    if kind == "outliers":
+        tail[: max(1, n // 1000)] = 1e6
+    elif kind == "ties":
+        tail = np.round(tail, 1)
+    elif kind == "nan":
+        tail[::97] = np.nan
+    head = tail[:0] if symmetric else rng.normal(size=max(1, n // 3))
+    serial = layouts._bucket_projection_order(tail, head, symmetric)
+    for shift in (0, 6, 12):
+        parallel = layouts._parallel_bucket_projection_order(
+            tail, head, symmetric, 7, shift
+        )
+        for expected, actual in zip(serial, parallel):
+            np.testing.assert_array_equal(actual, expected)
+
+
+def test_projection_order_dispatch_is_size_independent(monkeypatch):
+    rng = np.random.RandomState(0)
+    embedding = rng.normal(size=(40000, 2)).astype(np.float32)
+    serial = layouts._projection_order_and_source_ranks(
+        embedding, embedding, np.random.RandomState(1)
+    )
+    monkeypatch.setattr(layouts, "PARALLEL_PROJECTION_SORT_MIN_SIZE", 1000)
+    parallel = layouts._projection_order_and_source_ranks(
+        embedding, embedding, np.random.RandomState(1)
+    )
+    for expected, actual in zip(serial, parallel):
+        np.testing.assert_array_equal(actual, expected)
