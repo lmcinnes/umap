@@ -356,8 +356,9 @@ def smooth_knn_dist(distances, k, n_iter=64, local_connectivity=1.0, bandwidth=1
         The number of nearest neighbors to approximate for.
 
     n_iter: int (optional, default 64)
-        We need to binary search for the correct distance value. This is the
-        max number of iterations to use in such a search.
+        We need to search for the correct distance value (via a safeguarded
+        Newton iteration). This is the max number of iterations to use in
+        such a search.
 
     local_connectivity: int (optional, default 1)
         The local connectivity required -- i.e. the number of nearest
@@ -417,13 +418,23 @@ def smooth_knn_dist(distances, k, n_iter=64, local_connectivity=1.0, bandwidth=1
         elif non_zero_dists.shape[0] > 0:
             rho[i] = np.max(non_zero_dists)
 
+        # Safeguarded Newton iteration. In terms of beta = 1 / sigma the row
+        # sum f(beta) = sum_j exp(-beta * d_j) is convex and decreasing, so
+        # Newton steps in beta converge quickly and monotonically once below
+        # the root. The [lo, hi] bisection bracket on sigma is maintained and
+        # used as a fallback whenever a Newton step leaves it.
         for n in range(n_iter):
 
             psum = 0.0
+            dpsum = 0.0  # -df/dbeta = sum_j d_j * exp(-beta * d_j)
             for j in range(1, distances.shape[1]):
                 d = distances[i, j] - rho[i]
                 if d > 0:
-                    psum += np.exp(-(d / mid))
+                    w = np.exp(-(d / mid))
+                    psum += w
+                    # Skip w == 0 so inf distances don't produce inf * 0
+                    if w > 0.0:
+                        dpsum += d * w
                 else:
                     psum += 1.0
 
@@ -432,13 +443,21 @@ def smooth_knn_dist(distances, k, n_iter=64, local_connectivity=1.0, bandwidth=1
 
             if psum > target:
                 hi = mid
-                mid = (lo + hi) / 2.0
             else:
                 lo = mid
-                if hi >= NPY_FLOATMAX:
-                    mid *= 2
-                else:
-                    mid = (lo + hi) / 2.0
+
+            candidate = -1.0
+            if dpsum > 0.0:
+                beta = 1.0 / mid + (psum - target) / dpsum
+                if beta > 0.0:
+                    candidate = 1.0 / beta
+
+            if lo < candidate < hi:
+                mid = candidate
+            elif hi >= NPY_FLOATMAX:
+                mid *= 2
+            else:
+                mid = (lo + hi) / 2.0
 
         result[i] = mid
 
