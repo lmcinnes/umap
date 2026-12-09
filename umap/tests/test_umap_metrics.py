@@ -79,10 +79,15 @@ def spatial_check(metric, spatial_data, spatial_distances, with_grad=False):
     run_test_metric(metric, spatial_data, dist_matrix, with_grad=with_grad)
 
 
+def _reference_metric(metric):
+    # scikit-learn 1.10 dropped "matching", which equals hamming on binary data
+    return "hamming" if metric == "matching" else metric
+
+
 def binary_check(metric, binary_data, binary_distances):
     # Check that metric is supported for this test, otherwise, fail!
     assert metric in binary_distances, f"{metric} not valid for binary data"
-    dist_matrix = pairwise_distances(binary_data, metric=metric)
+    dist_matrix = pairwise_distances(binary_data, metric=_reference_metric(metric))
 
     if metric in ("jaccard", "dice", "sokalsneath", "yule"):
         dist_matrix[np.where(~np.isfinite(dist_matrix))] = 0.0
@@ -164,7 +169,7 @@ def sparse_binary_check(metric, sparse_binary_data):
         metric in spdist.sparse_named_distances
     ), f"{metric} not supported for sparse data"
     dist_matrix = pairwise_distances(
-        np.asarray(sparse_binary_data.todense()), metric=metric
+        np.asarray(sparse_binary_data.todense()), metric=_reference_metric(metric)
     )
     if metric in ("jaccard", "dice", "sokalsneath", "yule"):
         dist_matrix[np.where(~np.isfinite(dist_matrix))] = 0.0
