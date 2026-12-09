@@ -2353,6 +2353,106 @@ def _l9_table_key(
 # cores take fewer chunks, large enough that claims are rare.
 _L9_SOURCE_CHUNK = 64
 
+# Per-edge record of the radial-table kernel: the target vertex and the
+# firing rate 1 / epochs_per_sample (in (0, 1]). The schedule is a function of
+# the epoch alone (see _l9_firing and _l9_negatives_for_firing), so the
+# records are read-only: 8 bytes per edge, 16 edges per 128-byte line.
+L9_EDGE_DTYPE = np.dtype([("to", np.int32), ("rate", np.float32)], align=True)
+_L9_EDGE_TYPE = numba.from_dtype(L9_EDGE_DTYPE)
+
+
+@numba.njit(parallel=True, cache=True)
+def _l9_fill_edges(csr_indices, epochs_per_sample, edges):
+    for k in numba.prange(csr_indices.shape[0]):
+        edges[k].to = csr_indices[k]
+        eps = epochs_per_sample[k]
+        # epochs_per_sample >= 1 (at most one firing per epoch); edges that
+        # never fire are marked by a non-positive value.
+        edges[k].rate = np.float32(0.0) if eps <= 0.0 else np.float32(min(1.0, 1.0 / eps))
+
+
+def _l9_edges(csr_indices, epochs_per_sample):
+    """Read-only (to, rate) edge records for the radial-table kernel."""
+    edges = np.empty(csr_indices.shape[0], dtype=L9_EDGE_DTYPE)
+    _l9_fill_edges(
+        np.ascontiguousarray(csr_indices), np.ascontiguousarray(epochs_per_sample), edges
+    )
+    return edges
+
+
+@numba.njit(inline="always")
+def _l9_firing(rate, n):
+    """Number of times an edge has fired by epoch ``n`` if it fires in epoch
+    ``n``, else 0.
+
+    An edge of rate r = 1 / epochs_per_sample has fired floor(n r) times by
+    the end of epoch n, so it fires in epoch n exactly when that count steps
+    up. This matches the epoch_of_next_sample <= n schedule (next sample at
+    k * epochs_per_sample) up to rounding at exact boundaries.
+    """
+    if n < 1:
+        return 0
+    fired = np.int64(np.floor(np.float64(n) * rate))
+    if fired > np.int64(np.floor(np.float64(n - 1) * rate)):
+        return fired
+    return 0
+
+
+@numba.njit(inline="always")
+def _l9_negatives_for_firing(fired, negatives_per_firing):
+    """Negative samples drawn at an edge's ``fired``-th firing.
+
+    The stateful schedule draws, at each firing, every negative sample due
+    since the last one (one per epochs_per_sample / negatives_per_firing
+    epochs, the first due one interval in). Counting them at the ideal
+    firing times k * epochs_per_sample makes the k-th firing draw
+    floor(k c) - floor((k - 1) c) with c = negatives_per_firing, one fewer at
+    the first. Over a run this is within a few samples per edge of the
+    stateful count (0.13% fewer in total on MNIST and fmnistX 2M).
+    """
+    count = np.int64(np.floor(fired * negatives_per_firing)) - np.int64(
+        np.floor((fired - 1) * negatives_per_firing)
+    )
+    if fired == 1:
+        count -= 1
+    return count
+
+
+@numba.njit(inline="always")
+def _l9_row_contains(edges, start, end, value):
+    """Whether the sorted ``to`` fields of edges[start:end] contain value."""
+    low = start
+    high = end
+    while low < high:
+        middle = (low + high) >> 1
+        if edges[middle].to < value:
+            low = middle + 1
+        else:
+            high = middle
+    return low < end and edges[low].to == value
+
+
+def _stateful_schedule_at(epochs_per_sample, negative_sample_rate, n):
+    """The stateful per-edge schedule arrays equivalent to the l9 kernel's
+    stateless schedule at the start of epoch ``n`` (for the non-table
+    fallback kernel)."""
+    rate = np.where(
+        epochs_per_sample > 0.0,
+        np.minimum(1.0, 1.0 / np.maximum(epochs_per_sample, 1e-300)),
+        0.0,
+    ).astype(np.float32).astype(np.float64)
+    fired = np.floor(max(n - 1, 0) * rate) if n >= 1 else np.zeros_like(rate)
+    epochs_per_negative_sample = epochs_per_sample / negative_sample_rate * 1.5
+    negatives_per_firing = negative_sample_rate / 1.5
+    drawn = np.maximum(0.0, np.floor(fired * negatives_per_firing) - 1.0)
+    epoch_of_next_sample = epochs_per_sample * (fired + 1.0)
+    epoch_of_next_negative_sample = epochs_per_negative_sample * (drawn + 1.0)
+    return (
+        epochs_per_negative_sample,
+        epoch_of_next_negative_sample,
+        epoch_of_next_sample,
+    )
+
 
 @numba.njit(
     fastmath=FASTMATH_FLAGS,
@@ -2376,6 +2476,8 @@ _L9_SOURCE_CHUNK = 64
         "selection_step": numba.types.intp,
         "stream": numba.types.uint64,
         "negative_row": numba.types.intp,
+        "fired": numba.types.int64,
+        "n_neg_samples": numba.types.int64,
     },
 )
 def _l9_adam_source_gradient(
@@ -2383,16 +2485,13 @@ def _l9_adam_source_gradient(
     head_embedding,
     tail_embedding,
     csr_indptr,
-    csr_indices,
+    edges,
     n_vertices,
-    epochs_per_sample,
     a,
     b,
     gamma,
     dim,
-    epochs_per_negative_sample,
-    epoch_of_next_negative_sample,
-    epoch_of_next_sample,
+    negatives_per_firing,
     n,
     updates,
     to_node_order,
@@ -2409,7 +2508,8 @@ def _l9_adam_source_gradient(
 ):
     """Accumulate one source's attractive and repulsive gradients for an epoch.
 
-    With ``hash_negatives`` the window covers every reference point, so each
+    Edges fire on the stateless schedule of ``_l9_firing``. With
+    ``hash_negatives`` the window covers every reference point, so each
     negative is drawn directly from a counter-based hash stream (one per edge,
     keyed by ``hash_key``) instead of indexing a shuffled order array.
 
@@ -2432,206 +2532,196 @@ def _l9_adam_source_gradient(
         c1 = current[1]
         u0 = updates[from_node, 0]
         u1 = updates[from_node, 1]
+    edge_start = csr_indptr[from_node]
+    edge_end = csr_indptr[from_node + 1]
+    attraction = -2.0 * a * b
 
-    for raw_index in range(csr_indptr[from_node], csr_indptr[from_node + 1]):
-        if epoch_of_next_sample[raw_index] <= n:
-            to_node = csr_indices[raw_index]
+    for raw_index in range(edge_start, edge_end):
+        fired = _l9_firing(edges[raw_index].rate, n)
+        if fired == 0:
+            continue
+        to_node = edges[raw_index].to
+        # d^(2(b-1)) / (1 + a d^(2b)) with one pow: d^(2b) / (d^2 (1 + a d^(2b))).
+        if dim == 2:
+            d0 = c0 - tail_embedding[to_node, 0]
+            d1 = c1 - tail_embedding[to_node, 1]
+            dist_squared = d0 * d0
+            dist_squared += d1 * d1
+            if dist_squared > 0.0:
+                power = pow(dist_squared, b)
+                grad_coeff = attraction * power / (dist_squared * (a * power + 1.0))
+                grad_d = grad_coeff * d0
+                u0 += grad_d
+                grad_d = grad_coeff * d1
+                u1 += grad_d
+        else:
+            other = tail_embedding[to_node]
+            dist_squared = rdist(current, other)
+            if dist_squared > 0.0:
+                power = pow(dist_squared, b)
+                grad_coeff = attraction * power / (dist_squared * (a * power + 1.0))
+                for d in range(dim):
+                    grad_d = grad_coeff * (current[d] - other[d])
+                    updates[from_node, d] += grad_d
+
+        n_neg_samples = _l9_negatives_for_firing(fired, negatives_per_firing)
+
+        stream = np.uint64(0)
+        selection = 0
+        selection_step = 0
+        if hash_negatives:
+            stream = _splitmix64(
+                hash_key ^ (np.uint64(raw_index) * np.uint64(0xD1B54A32D192ED03))
+            )
+        else:
+            # Sample p uses (raw_index * (n + p + 1)) % range; advance it
+            # incrementally instead of dividing for every sample.
+            selection = (raw_index * n) % negative_selection_range
+            selection_step = raw_index % negative_selection_range
+        for p in range(n_neg_samples):
+            if hash_negatives:
+                # One LCG step per sample from a SplitMix64-mixed per-edge
+                # seed; the high 32 bits pick the node.
+                stream = stream * np.uint64(6364136223846793005) + np.uint64(
+                    1442695040888963407
+                )
+                to_node = np.intp(_bounded_random(stream, n_vertices))
+                negative_row = to_node
+            else:
+                selection += selection_step
+                if selection >= negative_selection_range:
+                    selection -= negative_selection_range
+                # range_start + selection < n_vertices by construction.
+                negative_row = range_start + selection
+                if use_window:
+                    if exclude_graph_neighbors:
+                        to_node = to_node_order[negative_row]
+                else:
+                    to_node = to_node_order[negative_row]
+                    negative_row = to_node
+            if exclude_graph_neighbors:
+                if not transform_mode and to_node == from_node:
+                    continue
+                if _l9_row_contains(edges, edge_start, edge_end, to_node):
+                    continue
+
             if dim == 2:
-                d0 = c0 - tail_embedding[to_node, 0]
-                d1 = c1 - tail_embedding[to_node, 1]
+                d0 = c0 - negative_positions[negative_row, 0]
+                d1 = c1 - negative_positions[negative_row, 1]
                 dist_squared = d0 * d0
                 dist_squared += d1 * d1
                 if dist_squared > 0.0:
-                    grad_coeff = -2.0 * a * b * pow(dist_squared, b - 1.0)
-                    grad_coeff /= a * pow(dist_squared, b) + 1.0
-                    grad_d = grad_coeff * d0
-                    u0 += grad_d
-                    grad_d = grad_coeff * d1
-                    u1 += grad_d
+                    coeff = _l9_lookup(dist_squared, radial_table, 9)
+                    if coeff >= 0.0:
+                        u0 += coeff * d0
+                        u1 += coeff * d1
+                    else:
+                        grad_coeff = negative_sample_scaling * 2.0 * gamma * b
+                        grad_coeff /= (0.001 + dist_squared) * (
+                            a * pow(dist_squared, b) + 1
+                        )
+                        if grad_coeff > 0.0:
+                            grad_norm = np.sqrt(grad_coeff * grad_coeff * dist_squared)
+                            scale = min(gamma, 16.0) * np.tanh(grad_norm / gamma) / grad_norm
+                            u0 += grad_coeff * d0 * scale
+                            u1 += grad_coeff * d1 * scale
             else:
-                other = tail_embedding[to_node]
+                other = negative_positions[negative_row]
                 dist_squared = rdist(current, other)
                 if dist_squared > 0.0:
-                    grad_coeff = -2.0 * a * b * pow(dist_squared, b - 1.0)
-                    grad_coeff /= a * pow(dist_squared, b) + 1.0
-                    for d in range(dim):
-                        grad_d = grad_coeff * (current[d] - other[d])
-                        updates[from_node, d] += grad_d
-
-            epoch_of_next_sample[raw_index] += epochs_per_sample[raw_index]
-
-            n_neg_samples = int(
-                (n - epoch_of_next_negative_sample[raw_index])
-                / epochs_per_negative_sample[raw_index]
-            )
-
-            stream = np.uint64(0)
-            selection = 0
-            selection_step = 0
-            if hash_negatives:
-                stream = _splitmix64(
-                    hash_key ^ (np.uint64(raw_index) * np.uint64(0xD1B54A32D192ED03))
-                )
-            else:
-                # Sample p uses (raw_index * (n + p + 1)) % range; advance it
-                # incrementally instead of dividing for every sample.
-                selection = (raw_index * n) % negative_selection_range
-                selection_step = raw_index % negative_selection_range
-            for p in range(n_neg_samples):
-                if hash_negatives:
-                    # One LCG step per sample from a SplitMix64-mixed per-edge
-                    # seed; the high 32 bits pick the node.
-                    stream = stream * np.uint64(6364136223846793005) + np.uint64(
-                        1442695040888963407
-                    )
-                    to_node = np.intp(_bounded_random(stream, n_vertices))
-                    negative_row = to_node
-                else:
-                    selection += selection_step
-                    if selection >= negative_selection_range:
-                        selection -= negative_selection_range
-                    # range_start + selection < n_vertices by construction.
-                    negative_row = range_start + selection
-                    if use_window:
-                        if exclude_graph_neighbors:
-                            to_node = to_node_order[negative_row]
+                    coeff = _l9_lookup(dist_squared, radial_table, 9)
+                    if coeff >= 0.0:
+                        for d in range(dim):
+                            updates[from_node, d] += coeff * (current[d] - other[d])
                     else:
-                        to_node = to_node_order[negative_row]
-                        negative_row = to_node
-                if exclude_graph_neighbors:
-                    if not transform_mode and to_node == from_node:
-                        continue
-                    edge_start = csr_indptr[from_node]
-                    edge_end = csr_indptr[from_node + 1]
-                    edge_position = np.searchsorted(
-                        csr_indices[edge_start:edge_end], to_node
-                    )
-                    if (
-                        edge_position < edge_end - edge_start
-                        and csr_indices[edge_start + edge_position] == to_node
-                    ):
-                        continue
-
-                if dim == 2:
-                    d0 = c0 - negative_positions[negative_row, 0]
-                    d1 = c1 - negative_positions[negative_row, 1]
-                    dist_squared = d0 * d0
-                    dist_squared += d1 * d1
-                    if dist_squared > 0.0:
-                        coeff = _l9_lookup(dist_squared, radial_table, 9)
-                        if coeff >= 0.0:
-                            u0 += coeff * d0
-                            u1 += coeff * d1
-                        else:
-                            grad_coeff = negative_sample_scaling * 2.0 * gamma * b
-                            grad_coeff /= (0.001 + dist_squared) * (
-                                a * pow(dist_squared, b) + 1
-                            )
-                            if grad_coeff > 0.0:
-                                grad_norm = np.sqrt(
-                                    grad_coeff * grad_coeff * dist_squared
-                                )
-                                scale = (
-                                    min(gamma, 16.0)
-                                    * np.tanh(grad_norm / gamma)
-                                    / grad_norm
-                                )
-                                u0 += grad_coeff * d0 * scale
-                                u1 += grad_coeff * d1 * scale
-                else:
-                    other = negative_positions[negative_row]
-                    dist_squared = rdist(current, other)
-                    if dist_squared > 0.0:
-                        coeff = _l9_lookup(dist_squared, radial_table, 9)
-                        if coeff >= 0.0:
+                        grad_coeff = negative_sample_scaling * 2.0 * gamma * b
+                        grad_coeff /= (0.001 + dist_squared) * (
+                            a * pow(dist_squared, b) + 1
+                        )
+                        if grad_coeff > 0.0:
+                            grad_norm = np.sqrt(grad_coeff * grad_coeff * dist_squared)
+                            scale = min(gamma, 16.0) * np.tanh(grad_norm / gamma) / grad_norm
                             for d in range(dim):
-                                updates[from_node, d] += coeff * (current[d] - other[d])
-                        else:
-                            grad_coeff = negative_sample_scaling * 2.0 * gamma * b
-                            grad_coeff /= (0.001 + dist_squared) * (
-                                a * pow(dist_squared, b) + 1
-                            )
-                            if grad_coeff > 0.0:
-                                grad_norm = np.sqrt(
-                                    grad_coeff * grad_coeff * dist_squared
+                                updates[from_node, d] += (
+                                    grad_coeff * (current[d] - other[d]) * scale
                                 )
-                                scale = (
-                                    min(gamma, 16.0)
-                                    * np.tanh(grad_norm / gamma)
-                                    / grad_norm
-                                )
-                                for d in range(dim):
-                                    updates[from_node, d] += (
-                                        grad_coeff * (current[d] - other[d]) * scale
-                                    )
-
-            epoch_of_next_negative_sample[raw_index] += (
-                n_neg_samples * epochs_per_negative_sample[raw_index]
-            )
 
     if dim == 2:
         updates[from_node, 0] = u0
         updates[from_node, 1] = u1
 
 
+_F4_2D = numba.types.float32[:, ::1]
+_I4_1D = numba.types.int32[::1]
+
+
 @numba.njit(
-    "void(f4[:, ::1], f4[:, ::1], i4[::1], i4[::1], i8, f8[::1], f8, f8, f8, i8, f8, f8[::1], f8[::1], f8[::1], i8, f4[:, ::1], f4[:, ::1], f4[:, ::1], f8, f8, i4[::1], i4[::1], i4[::1], i8, i8, f8, b1, f8[::1], i8, i8, f4[:, ::1])",
+    numba.void(
+        _F4_2D,  # head_embedding
+        _F4_2D,  # tail_embedding
+        _I4_1D,  # csr_indptr
+        _L9_EDGE_TYPE[::1],  # edges
+        numba.types.int64,  # n_vertices
+        numba.types.float64,  # a
+        numba.types.float64,  # b
+        numba.types.float64,  # gamma
+        numba.types.int64,  # dim
+        numba.types.float64,  # alpha
+        numba.types.float64,  # negatives_per_firing
+        numba.types.int64,  # n
+        _F4_2D,  # updates
+        _F4_2D,  # adam_m
+        _F4_2D,  # adam_v
+        numba.types.float64,  # beta1
+        numba.types.float64,  # beta2
+        _I4_1D,  # to_node_order
+        _I4_1D,  # source_ranks
+        numba.types.int64,  # negative_selection_range
+        numba.types.float64,  # negative_sample_scale
+        numba.types.boolean,  # exclude_graph_neighbors
+        numba.types.float64[::1],  # radial_table
+        numba.types.int64,  # n_workers
+        numba.types.int64,  # negative_hash_key
+        _F4_2D,  # window_positions
+    ),
     fastmath=FASTMATH_FLAGS,
     parallel=True,
     cache=True,
-    locals={
-        "updates": numba.types.float32[:, ::1],
-        "from_node": numba.types.intp,
-        "to_node": numba.types.intp,
-        "raw_index": numba.types.intp,
-        "dist_squared": numba.types.float32,
-        "grad_coeff": numba.types.float32,
-        "grad_d": numba.types.float32,
-        "c0": numba.types.float32,
-        "c1": numba.types.float32,
-        "d0": numba.types.float32,
-        "d1": numba.types.float32,
-        "u0": numba.types.float32,
-        "u1": numba.types.float32,
-        "range_start": numba.types.intp,
-        "selection": numba.types.intp,
-        "selection_step": numba.types.intp,
-    },
 )
 def _l9_single_epoch_adam(
     head_embedding,
     tail_embedding,
     csr_indptr,
-    csr_indices,
+    edges,
     n_vertices,
-    epochs_per_sample,
     a,
     b,
     gamma,
     dim,
     alpha,
-    epochs_per_negative_sample,
-    epoch_of_next_negative_sample,
-    epoch_of_next_sample,
+    negatives_per_firing,
     n,
     updates,
     adam_m,
     adam_v,
     beta1,
     beta2,
-    from_node_order,
     to_node_order,
     source_ranks,
-    block_size=256,
-    negative_selection_range=200_000,
-    negative_sample_scale=-1.0,
-    exclude_graph_neighbors=False,
-    radial_table=None,
-    n_workers=1,
-    negative_hash_key=-1,
-    window_positions=None,
+    negative_selection_range,
+    negative_sample_scale,
+    exclude_graph_neighbors,
+    radial_table,
+    n_workers,
+    negative_hash_key,
+    window_positions,
 ):
     """One Adam epoch of the radial-table (l9) kernel.
+
+    ``edges`` holds the (to, rate) records of ``_l9_edges`` in CSR order; the
+    sampling schedule depends only on them and the epoch ``n``, so nothing
+    per edge is written. ``negatives_per_firing`` is the mean number of
+    negative samples per positive one (negative_sample_rate / 1.5).
 
     ``window_positions`` holds ``tail_embedding[to_node_order]`` (filled by
     ``_gather_rows`` for the current order) when the hard-negative window is
@@ -2646,7 +2736,7 @@ def _l9_single_epoch_adam(
         negative_sample_scaling = negative_selection_range / n_vertices
     else:
         negative_sample_scaling = negative_sample_scale
-    transform_mode = from_node_order.shape[0] != to_node_order.shape[0]
+    transform_mode = head_embedding.shape[0] != tail_embedding.shape[0]
     hash_negatives = negative_hash_key >= 0 and negative_selection_range >= n_vertices
     hash_key = _splitmix64(np.uint64(max(0, negative_hash_key)))
     use_window = (
@@ -2655,75 +2745,32 @@ def _l9_single_epoch_adam(
         and window_positions.shape[0] > 0
     )
     negative_positions = window_positions if use_window else tail_embedding
-    # Within a single block the gradient pass only reads the embeddings, and
-    # each source writes only its own update row and edge counters, so the
-    # visiting order cannot change the result. Visiting sources in memory
-    # order turns the CSR and per-edge schedule reads into sequential streams.
-    single_block = block_size >= n_from_vertices
-    for block_start in range(0, n_from_vertices, block_size):
-        block_end = min(block_start + block_size, n_from_vertices)
-        if single_block:
-            # Dynamic scheduling: each worker claims chunks of sources from a
-            # shared counter, so cores of different speeds stay busy until the
-            # epoch ends instead of waiting on a static equal split.
-            next_chunk = np.zeros(1, dtype=np.int64)
-            for worker in numba.prange(max(1, n_workers)):
-                while True:
-                    chunk_start = _atomic_fetch_add(next_chunk, _L9_SOURCE_CHUNK)
-                    if chunk_start >= n_from_vertices:
-                        break
-                    chunk_end = min(chunk_start + _L9_SOURCE_CHUNK, n_from_vertices)
-                    for from_node in range(chunk_start, chunk_end):
-                        _l9_adam_source_gradient(
-                            from_node,
-                            head_embedding,
-                            tail_embedding,
-                            csr_indptr,
-                            csr_indices,
-                            n_vertices,
-                            epochs_per_sample,
-                            a,
-                            b,
-                            gamma,
-                            dim,
-                            epochs_per_negative_sample,
-                            epoch_of_next_negative_sample,
-                            epoch_of_next_sample,
-                            n,
-                            updates,
-                            to_node_order,
-                            source_ranks,
-                            negative_selection_range,
-                            negative_sample_scaling,
-                            transform_mode,
-                            exclude_graph_neighbors,
-                            radial_table,
-                            hash_negatives,
-                            hash_key,
-                            negative_positions,
-                            use_window,
-                        )
-        else:
-            for raw_idx in numba.prange(block_start, block_end):
-                if transform_mode:
-                    from_node = from_node_order[raw_idx]
-                else:
-                    from_node = to_node_order[from_node_order[raw_idx]]
+    # The gradient pass only reads the embeddings and each source writes only
+    # its own update row, so the visiting order cannot change the result.
+    # Sources are visited in memory order (sequential CSR reads), and workers
+    # claim chunks of them from a shared counter, so cores of different
+    # speeds stay busy until the epoch ends instead of waiting on a static
+    # equal split.
+    next_chunk = np.zeros(1, dtype=np.int64)
+    for worker in numba.prange(max(1, n_workers)):
+        while True:
+            chunk_start = _atomic_fetch_add(next_chunk, _L9_SOURCE_CHUNK)
+            if chunk_start >= n_from_vertices:
+                break
+            chunk_end = min(chunk_start + _L9_SOURCE_CHUNK, n_from_vertices)
+            for from_node in range(chunk_start, chunk_end):
                 _l9_adam_source_gradient(
                     from_node,
                     head_embedding,
                     tail_embedding,
                     csr_indptr,
-                    csr_indices,
+                    edges,
                     n_vertices,
-                    epochs_per_sample,
                     a,
                     b,
                     gamma,
                     dim,
-                    epochs_per_negative_sample,
-                    epoch_of_next_negative_sample,
-                    epoch_of_next_sample,
+                    negatives_per_firing,
                     n,
                     updates,
                     to_node_order,
@@ -2739,28 +2786,22 @@ def _l9_single_epoch_adam(
                     use_window,
                 )
 
-        for raw_idx in numba.prange(block_start, block_end):
-            if single_block:
-                from_node = raw_idx
-            elif transform_mode:
-                from_node = from_node_order[raw_idx]
-            else:
-                from_node = to_node_order[from_node_order[raw_idx]]
-            for d in range(dim):
-                if updates[from_node, d] != 0.0:
-                    adam_m[from_node, d] = (
-                        beta1 * adam_m[from_node, d]
-                        + (1.0 - beta1) * updates[from_node, d]
-                    )
-                    adam_v[from_node, d] = (
-                        beta2 * adam_v[from_node, d]
-                        + (1.0 - beta2) * updates[from_node, d] ** 2
-                    )
-                    m_est = adam_m[from_node, d] / (1.0 - pow(beta1, n + 1))
-                    v_est = adam_v[from_node, d] / (1.0 - pow(beta2, n + 1))
-                    head_embedding[from_node, d] += (
-                        alpha * m_est / (np.sqrt(v_est) + ADAM_EPSILON)
-                    )
+    for from_node in numba.prange(n_from_vertices):
+        for d in range(dim):
+            if updates[from_node, d] != 0.0:
+                adam_m[from_node, d] = (
+                    beta1 * adam_m[from_node, d]
+                    + (1.0 - beta1) * updates[from_node, d]
+                )
+                adam_v[from_node, d] = (
+                    beta2 * adam_v[from_node, d]
+                    + (1.0 - beta2) * updates[from_node, d] ** 2
+                )
+                m_est = adam_m[from_node, d] / (1.0 - pow(beta1, n + 1))
+                v_est = adam_v[from_node, d] / (1.0 - pow(beta2, n + 1))
+                head_embedding[from_node, d] += (
+                    alpha * m_est / (np.sqrt(v_est) + ADAM_EPSILON)
+                )
 
 
 def optimize_layout_euclidean(
@@ -2996,9 +3037,24 @@ def optimize_layout_euclidean(
         epochs_list = n_epochs
         n_epochs = max(epochs_list)
 
-    epochs_per_negative_sample = epochs_per_sample / negative_sample_rate
-    epoch_of_next_negative_sample = epochs_per_negative_sample.copy()
-    epoch_of_next_sample = epochs_per_sample.copy()
+    # The radial-table Adam kernel keeps no per-edge state: its schedule is a
+    # function of the epoch and read-only (to, rate) edge records.
+    stateless_schedule = (
+        optimizer == "adam"
+        and not densmap
+        and _enable_l9
+        and head_embedding.shape[0] > 1024
+        and csr_indices is not None
+    )
+    if stateless_schedule:
+        l9_edges = _l9_edges(csr_indices, epochs_per_sample)
+        epochs_per_negative_sample = None
+        epoch_of_next_negative_sample = None
+        epoch_of_next_sample = None
+    else:
+        epochs_per_negative_sample = epochs_per_sample / negative_sample_rate
+        epoch_of_next_negative_sample = epochs_per_negative_sample.copy()
+        epoch_of_next_sample = epochs_per_sample.copy()
     updates = np.zeros((head_embedding.shape[0], dim), dtype=np.float32)
     node_order = np.arange(head_embedding.shape[0], dtype=np.int32)
     if tail_embedding.shape[0] != head_embedding.shape[0] or optimizer == "adam":
@@ -3031,7 +3087,7 @@ def optimize_layout_euclidean(
     b_schedule = np.full(n_epochs, b)
 
     # Adjust negative sampling rates for non-compatibility optimizers
-    if optimizer != "compatibility":
+    if optimizer != "compatibility" and not stateless_schedule:
         epochs_per_negative_sample *= 1.5
         epoch_of_next_negative_sample *= 1.5
 
@@ -3380,37 +3436,42 @@ def optimize_layout_euclidean(
                     _l9_single_epoch_adam(
                         head_embedding,
                         tail_embedding,
-                        csr_indptr,
-                        csr_indices,
+                        np.asarray(csr_indptr, dtype=np.int32),
+                        l9_edges,
                         n_vertices,
-                        epochs_per_sample,
-                        a,
-                        b_schedule[n],
-                        gamma_schedule[n],
+                        float(a),
+                        float(b_schedule[n]),
+                        float(gamma_schedule[n]),
                         dim,
-                        alpha_schedule[n],
-                        epochs_per_negative_sample,
-                        epoch_of_next_negative_sample,
-                        epoch_of_next_sample,
+                        float(alpha_schedule[n]),
+                        negative_sample_rate / 1.5,
                         n,
                         updates,
                         adam_m,
                         adam_v,
-                        beta1_schedule[n],
-                        beta2_schedule[n],
-                        node_order,
+                        float(beta1_schedule[n]),
+                        float(beta2_schedule[n]),
                         to_node_order,
                         source_ranks,
-                        block_size=max(1, head_embedding.shape[0]),
-                        negative_selection_range=negative_selection_range_schedule[n],
-                        negative_sample_scale=resolved_negative_sample_scale,
-                        exclude_graph_neighbors=exclude_graph_neighbors,
-                        radial_table=_l9_table,
-                        n_workers=numba.get_num_threads(),
-                        negative_hash_key=negative_hash_key,
-                        window_positions=window_positions,
+                        int(negative_selection_range_schedule[n]),
+                        float(resolved_negative_sample_scale),
+                        bool(exclude_graph_neighbors),
+                        _l9_table,
+                        numba.get_num_threads(),
+                        int(negative_hash_key),
+                        window_positions,
                     )
                 else:
+                    if stateless_schedule:
+                        # Table ineligible this epoch: hand the general kernel
+                        # the equivalent stateful schedule for this epoch.
+                        (
+                            epochs_per_negative_sample,
+                            epoch_of_next_negative_sample,
+                            epoch_of_next_sample,
+                        ) = _stateful_schedule_at(
+                            epochs_per_sample, negative_sample_rate, n
+                        )
                     optimize_layout_euclidean_single_epoch_adam(
                         head_embedding,
                         tail_embedding,

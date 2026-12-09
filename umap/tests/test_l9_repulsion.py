@@ -12,7 +12,7 @@ def traced_layout(monkeypatch):
     epoch, make = layouts._l9_single_epoch_adam, layouts._l9_make_table
 
     def traced_epoch(*args, **kwargs):
-        calls.append(int(args[14]))
+        calls.append(int(args[11]))
         return epoch(*args, **kwargs)
 
     def traced_make(*args, **kwargs):
@@ -141,44 +141,57 @@ def test_l9_table_matches_direct_repulsion(traced_layout, optimizer, n_component
     np.testing.assert_allclose(step_tabled, step_direct, rtol=1e-3, atol=1e-5)
 
 
-@pytest.mark.parametrize("hash_key", [-1, 99])
-@pytest.mark.parametrize("dim", [2, 3])
-def test_l9_single_block_result_ignores_source_order(dim, hash_key):
-    # The speedups visit sources in memory order, schedule them dynamically
-    # across workers and skip the node shuffle; all rely on a single-block
-    # epoch being independent of source order and of the worker split.
-    rng = np.random.RandomState(3)
-    n, k = 1500, 8
+def _random_l9_graph(rng, n, k, dim):
     embedding = rng.normal(scale=3.0, size=(n, dim)).astype(np.float32)
     indices = np.sort(
         np.stack([rng.choice(n, k, replace=False) for _ in range(n)]), axis=1
     ).astype(np.int32).ravel()
     indptr = np.arange(0, n * k + 1, k, dtype=np.int32)
     epochs_per_sample = rng.uniform(1.0, 3.0, n * k)
-    epochs_per_negative = epochs_per_sample / 5.0 * 1.5
-    table = layouts._l9_make_table(1.577, 0.895, 1.0, 1.0, 9)
+    return embedding, indptr, layouts._l9_edges(indices, epochs_per_sample)
+
+
+def _l9_epochs(embedding, indptr, edges, n_epochs, n_workers, table, *,
+               selection_range=None, window=None, exclude=False, hash_key=-1,
+               projection_state=None):
+    n, dim = embedding.shape
+    e = embedding.copy()
+    updates = np.zeros((n, dim), dtype=np.float32)
+    adam_m = np.zeros((n, dim), dtype=np.float32)
+    adam_v = np.zeros((n, dim), dtype=np.float32)
     identity = np.arange(n, dtype=np.int32)
-    results = []
-    schedules = ((identity, 1), (rng.permutation(n).astype(np.int32), 4))
-    for order, n_workers in schedules:
-        e = embedding.copy()
-        next_negative = epochs_per_negative.copy()
-        next_sample = epochs_per_sample.copy()
-        updates = np.zeros((n, dim), dtype=np.float32)
-        adam_m = np.zeros((n, dim), dtype=np.float32)
-        adam_v = np.zeros((n, dim), dtype=np.float32)
-        for epoch in range(4):
-            layouts._l9_single_epoch_adam(
-                e, e, indptr, indices, n, epochs_per_sample, 1.577, 0.895, 1.0,
-                dim, 1.0, epochs_per_negative, next_negative, next_sample, epoch,
-                updates, adam_m, adam_v, 0.9, 0.99, order, identity, identity,
-                n, n, 1.0, False, table, n_workers, hash_key,
-                np.zeros((0, dim), dtype=np.float32),
+    for epoch in range(n_epochs):
+        to_order, source_ranks, positions = identity, identity, np.zeros((0, dim), np.float32)
+        if projection_state is not None:
+            to_order, source_ranks = layouts._projection_order_and_source_ranks(
+                e, e, projection_state
             )
-            updates[:] = 0.0
-        results.append(e)
-    assert not np.array_equal(results[0], embedding)
-    np.testing.assert_array_equal(results[0], results[1])
+            if window:
+                positions = np.empty_like(e)
+                layouts._gather_rows(e, to_order, positions)
+        layouts._l9_single_epoch_adam(
+            e, e, indptr, edges, n, 1.577, 0.895, 1.0, dim, 1.0, 5 / 1.5, epoch,
+            updates, adam_m, adam_v, 0.9, 0.99, to_order, source_ranks,
+            n if selection_range is None else selection_range, -1.0, exclude, table, n_workers,
+            hash_key, positions,
+        )
+        updates[:] = 0.0
+    return e
+
+
+@pytest.mark.parametrize("hash_key", [-1, 99])
+@pytest.mark.parametrize("dim", [2, 3])
+def test_l9_result_ignores_worker_split(dim, hash_key):
+    # Sources are claimed dynamically across workers; the gradient pass only
+    # reads the embeddings and each source writes only its own row, so the
+    # result must not depend on the worker split.
+    rng = np.random.RandomState(3)
+    embedding, indptr, edges = _random_l9_graph(rng, 1500, 8, dim)
+    table = layouts._l9_make_table(1.577, 0.895, 1.0, 1.0, 9)
+    one = _l9_epochs(embedding, indptr, edges, 4, 1, table, hash_key=hash_key)
+    four = _l9_epochs(embedding, indptr, edges, 4, 4, table, hash_key=hash_key)
+    assert not np.array_equal(one, embedding)
+    np.testing.assert_array_equal(one, four)
 
 
 @pytest.mark.parametrize("exclude", [False, True])
@@ -187,41 +200,16 @@ def test_l9_window_copy_matches_indirect_negatives(dim, exclude):
     # Reading the hard-negative window from a projection-ordered copy of the
     # embedding must give exactly the indirect to_node_order result.
     rng = np.random.RandomState(5)
-    n, k, window = 3000, 8, 400
-    embedding = rng.normal(scale=3.0, size=(n, dim)).astype(np.float32)
-    indices = np.sort(
-        np.stack([rng.choice(n, k, replace=False) for _ in range(n)]), axis=1
-    ).astype(np.int32).ravel()
-    indptr = np.arange(0, n * k + 1, k, dtype=np.int32)
-    epochs_per_sample = rng.uniform(1.0, 3.0, n * k)
-    epochs_per_negative = epochs_per_sample / 5.0 * 1.5
+    n, window = 3000, 400
+    embedding, indptr, edges = _random_l9_graph(rng, n, 8, dim)
     table = layouts._l9_make_table(1.577, 0.895, 1.0, window / n, 9)
-    identity = np.arange(n, dtype=np.int32)
-    results = []
-    for use_window in (False, True):
-        e = embedding.copy()
-        next_negative = epochs_per_negative.copy()
-        next_sample = epochs_per_sample.copy()
-        updates = np.zeros((n, dim), dtype=np.float32)
-        adam_m = np.zeros((n, dim), dtype=np.float32)
-        adam_v = np.zeros((n, dim), dtype=np.float32)
-        projection_state = np.random.RandomState(11)
-        for epoch in range(4):
-            order, ranks = layouts._projection_order_and_source_ranks(
-                e, e, projection_state
-            )
-            positions = np.zeros((0, dim), dtype=np.float32)
-            if use_window:
-                positions = np.empty_like(e)
-                layouts._gather_rows(e, order, positions)
-            layouts._l9_single_epoch_adam(
-                e, e, indptr, indices, n, epochs_per_sample, 1.577, 0.895, 1.0,
-                dim, 1.0, epochs_per_negative, next_negative, next_sample, epoch,
-                updates, adam_m, adam_v, 0.9, 0.99, identity, order, ranks,
-                n, window, -1.0, exclude, table, 4, -1, positions,
-            )
-            updates[:] = 0.0
-        results.append(e)
+    results = [
+        _l9_epochs(
+            embedding, indptr, edges, 4, 4, table, selection_range=window, window=use_window,
+            exclude=exclude, projection_state=np.random.RandomState(11),
+        )
+        for use_window in (False, True)
+    ]
     assert not np.array_equal(results[0], embedding)
     np.testing.assert_array_equal(results[0], results[1])
 
@@ -260,3 +248,56 @@ def test_projection_order_dispatch_is_size_independent(monkeypatch):
     )
     for expected, actual in zip(serial, parallel):
         np.testing.assert_array_equal(actual, expected)
+
+
+def _stateful_replay(epochs_per_sample, n_epochs, negative_sample_rate=5.0):
+    epn = epochs_per_sample / negative_sample_rate * 1.5
+    next_sample = epochs_per_sample.copy()
+    next_negative = epn.copy()
+    fired = np.zeros((n_epochs, epochs_per_sample.shape[0]), dtype=bool)
+    negatives = np.zeros(epochs_per_sample.shape[0], dtype=np.int64)
+    for n in range(n_epochs):
+        active = next_sample <= n
+        fired[n] = active
+        next_sample[active] += epochs_per_sample[active]
+        k = ((n - next_negative[active]) / epn[active]).astype(np.int64)
+        negatives[active] += k
+        next_negative[active] += k * epn[active]
+    return fired, negatives
+
+
+def test_l9_stateless_schedule_matches_stateful():
+    rng = np.random.RandomState(7)
+    epochs_per_sample = np.concatenate(
+        [np.ones(50), rng.uniform(1.0, 200.0, 4000), [2.0, 3.0, 4.0, 1.5, 2.5]]
+    )
+    edges = layouts._l9_edges(np.zeros(epochs_per_sample.shape[0], np.int32), epochs_per_sample)
+    n_epochs = 200
+    fired, negatives = _stateful_replay(epochs_per_sample, n_epochs)
+    stateless_fired = np.zeros_like(fired)
+    stateless_negatives = np.zeros_like(negatives)
+    for n in range(n_epochs):
+        for k in range(edges.shape[0]):
+            count = layouts._l9_firing(np.float64(edges[k]["rate"]), n)
+            if count:
+                stateless_fired[n, k] = True
+                stateless_negatives[k] += layouts._l9_negatives_for_firing(count, 5 / 1.5)
+    # Same firing epochs except at rare rounding boundaries.
+    assert np.mean(fired != stateless_fired) < 1e-4
+    np.testing.assert_array_equal(fired.sum(axis=0)[:50], stateless_fired.sum(axis=0)[:50])
+    # Negatives are counted at ideal firing times: a few per edge at most.
+    assert np.abs(negatives - stateless_negatives).max() <= 4
+    assert abs(stateless_negatives.sum() / negatives.sum() - 1.0) < 0.01
+
+
+def test_l9_stateful_schedule_at_agrees_with_firing():
+    rng = np.random.RandomState(8)
+    epochs_per_sample = rng.uniform(1.0, 50.0, 3000)
+    edges = layouts._l9_edges(np.zeros(3000, np.int32), epochs_per_sample)
+    for n in (0, 1, 7, 50, 123):
+        _, _, next_sample = layouts._stateful_schedule_at(epochs_per_sample, 5.0, n)
+        due = next_sample <= n
+        fires = np.array(
+            [layouts._l9_firing(np.float64(r), n) > 0 for r in edges["rate"]]
+        )
+        assert np.mean(due != fires) < 1e-3
