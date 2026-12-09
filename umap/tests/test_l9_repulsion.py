@@ -322,44 +322,102 @@ def test_l9_attraction_table_matches_direct(b):
     assert layouts._l9_attraction(np.float32(0.0), a, b, attraction, table) == 0.0
 
 
+_MASK64 = (1 << 64) - 1
+
+
+def _reference_source_gradient(
+    source, embedding, indptr, edges, n, epoch, a, b, gamma, rate_ratio, order, ranks,
+    selection_range, scaling, exclude, table, attraction_table, hash_key,
+    negative_positions, use_window,
+):
+    """Plain-Python statement of the l9 event sequence and forces."""
+    dim = embedding.shape[1]
+    hash_negatives = hash_key is not None
+    start = layouts.get_range_limits(ranks[source], selection_range, n)
+    lo, hi = indptr[source], indptr[source + 1]
+    row_targets = edges["to"][lo:hi]
+    positives, negatives = [], []
+    for e in range(lo, hi):
+        fired = layouts._l9_firing(np.float64(edges[e]["rate"]), epoch)
+        if fired == 0:
+            continue
+        positives.append(int(edges[e]["to"]))
+        count = layouts._l9_negatives_for_firing(fired, rate_ratio)
+        stream = int(layouts._splitmix64(np.uint64(
+            (int(hash_key) ^ ((e * 0xD1B54A32D192ED03) & _MASK64)) & _MASK64
+        ))) if hash_negatives else 0
+        selection, step = (e * epoch) % selection_range, e % selection_range
+        for _ in range(count):
+            if hash_negatives:
+                stream = (stream * 6364136223846793005 + 1442695040888963407) & _MASK64
+                row = ((stream >> 32) * n) >> 32
+                node = row
+            else:
+                selection = (selection + step) % selection_range
+                row = start + selection
+                node = int(order[row])
+                if not use_window:
+                    row = node
+            if exclude and (node == source or node in row_targets):
+                continue
+            negatives.append(row)
+    attraction = -2.0 * a * b
+    gradient = np.zeros(dim, dtype=np.float32)
+    current = embedding[source]
+    for row in positives:
+        delta = current - embedding[row]
+        coeff = layouts._l9_attraction(
+            np.float32(np.dot(delta, delta)), a, b, attraction, attraction_table
+        )
+        gradient += np.float32(coeff) * delta
+    for row in negatives:
+        delta = current - negative_positions[row]
+        coeff = layouts._l9_repulsion(
+            np.float32(np.dot(delta, delta)), table, scaling, gamma, a, b
+        )
+        gradient += np.float32(coeff) * delta
+    return gradient
+
+
 @pytest.mark.parametrize("exclude", [False, True])
-@pytest.mark.parametrize("hash_key", [-1, 99])
-def test_l9_batched_source_matches_scalar(hash_key, exclude):
-    # The prefetching 2-D path (used from L9_PREFETCH_MIN_SIZE points) must
-    # give the scalar path's gradient up to summation order.
+@pytest.mark.parametrize("hash_key", [None, 99])
+@pytest.mark.parametrize("dim", [2, 3])
+def test_l9_source_gradient_matches_reference(dim, hash_key, exclude):
     rng = np.random.RandomState(9)
-    n, window = 3000, 500
-    embedding, indptr, edges = _random_l9_graph(rng, n, 12, 2)
-    table = layouts._l9_make_table(1.577, 0.895, 1.0, window / n, 9)
-    attraction_table = layouts._l9_make_attraction_table(1.577, 0.895)
+    n, window, a, b, gamma, rate_ratio = 1200, 300, 1.577, 0.895, 1.0, 5 / 1.5
+    embedding, indptr, edges = _random_l9_graph(rng, n, 12, dim)
+    scaling = window / n
+    table = layouts._l9_make_table(a, b, gamma, scaling, 9)
+    attraction_table = layouts._l9_make_attraction_table(a, b)
     order, ranks = layouts._projection_order_and_source_ranks(
         embedding, embedding, np.random.RandomState(2)
     )
+    use_window = hash_key is None
     positions = np.empty_like(embedding)
     layouts._gather_rows(embedding, order, positions)
-    selection_range = n if hash_key >= 0 else window
-    use_window = hash_key < 0
     negative_positions = positions if use_window else embedding
-    hash_negatives = hash_key >= 0
-    key = layouts._splitmix64(np.uint64(max(0, hash_key)))
-    scalar = np.zeros((n, 2), dtype=np.float32)
-    batched = np.zeros((n, 2), dtype=np.float32)
-    positive_rows = np.empty(64, dtype=np.intp)
-    negative_rows = np.empty(64 * 5, dtype=np.intp)
-    for epoch in (2, 3, 7):
-        for source in range(n):
-            common = (
-                source, embedding, embedding, indptr, edges, n, 1.577, 0.895, 1.0,
+    selection_range = window if use_window else n
+    key = np.uint64(layouts._splitmix64(np.uint64(hash_key or 0)))
+    slots = int(np.floor(rate_ratio)) + 1
+    scratch = (
+        np.empty(64, np.intp), np.empty(64, np.int64), np.empty(64, np.intp),
+        np.empty(64 * slots, np.intp),
+    )
+    for epoch in (0, 2, 3, 7):
+        updates = np.zeros((n, dim), dtype=np.float32)
+        for source in range(0, n, 7):
+            layouts._l9_source_gradient(
+                source, embedding, embedding, indptr, edges, a, b, gamma,
+                rate_ratio, epoch, updates, order, ranks, selection_range,
+                scaling, False, exclude, table, attraction_table, not use_window, key,
+                negative_positions, use_window, *scratch,
             )
-            layouts._l9_adam_source_gradient(
-                *common, 2, 5 / 1.5, epoch, scalar, order, ranks, selection_range,
-                window / n, False, exclude, table, attraction_table, hash_negatives, key,
-                negative_positions, use_window,
+            expected = _reference_source_gradient(
+                source, embedding, indptr, edges, n, epoch, a, b, gamma, rate_ratio,
+                order, ranks, selection_range, scaling, exclude, table,
+                attraction_table, None if use_window else key, negative_positions,
+                use_window,
             )
-            layouts._l9_source_gradient_2d(
-                *common, 5 / 1.5, epoch, batched, order, ranks, selection_range,
-                window / n, False, exclude, table, attraction_table, hash_negatives, key,
-                negative_positions, use_window, positive_rows, negative_rows,
-            )
-        assert np.abs(scalar).max() > 0
-        np.testing.assert_allclose(batched, scalar, rtol=1e-4, atol=1e-5)
+            np.testing.assert_allclose(updates[source], expected, rtol=1e-4, atol=1e-5)
+        if epoch:
+            assert np.abs(updates).max() > 0
