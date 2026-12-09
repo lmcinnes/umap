@@ -7,7 +7,7 @@ Changes since 0.6.0
 -------------------
 
 * ``negative_selection_range`` now defaults to ``"auto"``, which sizes the
-  hard-negative window from the data: 10% of the points, at least 1,000 and
+  hard-negative window from the data: 15% of the points, at least 1,000 and
   at most 100,000. Hard negatives are now used from about 2,000 points
   instead of only above 200,000, which improves neighbor preservation and
   reduces tearing on mid-sized datasets. The parameter also accepts an
@@ -22,8 +22,10 @@ Changes since 0.6.0
   computed rather than stored, and memory reads are prefetched. Negative
   samples are now spread evenly over each point's window (they used to
   cluster in a small part of it), so layouts differ slightly from earlier
-  versions: with the window default above, neighbor preservation is a
-  little higher and tearing no worse.
+  versions: with the window default above, neighbor preservation and
+  label accuracy are at least as high; tearing is similar on most datasets,
+  up to about 10% higher on some mid-sized ones, and lower on millions of
+  points.
 
 What's new in 0.6
 -----------------

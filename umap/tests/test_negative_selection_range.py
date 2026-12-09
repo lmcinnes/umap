@@ -20,16 +20,16 @@ def test_default_is_auto():
         (1, 1),  # off
         (1_999, 1_999),  # the 1,000 floor is over half of n: off
         (2_000, 1_000),  # floor
-        (5_000, 1_000),  # floor (10% would be 500)
-        (20_000, 2_000),
-        (70_000, 7_000),
-        (700_000, 70_000),
-        (1_000_000, 100_000),  # ceiling
+        (5_000, 1_000),  # floor (15% would be 750)
+        (20_000, 3_000),
+        (70_000, 10_500),
+        (600_000, 90_000),
+        (700_000, 100_000),  # ceiling
         (7_042_386, 100_000),
     ],
 )
 def test_default_auto_rule(n, expected):
-    # 10% of n, clipped to [1,000, 100,000], off when over half of n.
+    # 15% of n, clipped to [1,000, 100,000], off when over half of n.
     assert resolve_negative_selection_range(n, "auto") == expected
 
 

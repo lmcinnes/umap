@@ -441,7 +441,7 @@ window makes the selection more local.
 
 The default, ``"auto"``, sizes the window from the number of vertices:
 
-* 10% of the vertices,
+* 15% of the vertices,
 * but at least 1,000 and at most 100,000 vertices,
 * and switched off (all vertices available) when the window would cover
   more than half of the data, which happens below about 2,000 vertices.
@@ -453,8 +453,8 @@ beyond that. Much smaller windows lose long-range repulsion: at millions
 of points, windows of a few thousand points let the layout contract and
 fragment. Those sweeps drew each point's negatives clustered in a small
 part of the window; negatives are now spread evenly over it, which acts
-more strongly, so the default was lowered from 15% and 200,000 to keep the
-same balance of local and global structure.
+more strongly on millions of points, so the ceiling was lowered from
+200,000 to 100,000 to keep the same balance of local and global structure.
 
 An int gives the window as an absolute number of vertices. A float in
 (0, 1] gives it as a fraction of the vertices; ``1.0`` switches hard

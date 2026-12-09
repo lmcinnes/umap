@@ -579,7 +579,7 @@ direction is favored. Because nearby negatives push harder, UMAP scales
 the repulsion of hard negatives down to keep the overall balance of
 forces, adapting the scale during the first half of the optimization.
 
-By default (``negative_selection_range="auto"``) the window holds 10% of
+By default (``negative_selection_range="auto"``) the window holds 15% of
 the dataset, at least 1,000 and at most 100,000 points. Below about
 2,000 points it would cover more than half of the data, so hard negative
 sampling is switched off there. On this dataset the window is the

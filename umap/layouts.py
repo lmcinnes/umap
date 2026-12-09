@@ -25,18 +25,21 @@ GENERIC_NEGATIVE_SEARCH_MAX_CANDIDATES = 4
 # max_fraction * n. beta = 0 keeps the window a fixed fraction of n, beta = 1
 # keeps it a fixed size. ceiling=None means no upper bound.
 #
-# Default: 10% of n, at least 1,000 and at most 100,000 points, off below about
+# Default: 15% of n, at least 1,000 and at most 100,000 points, off below about
 # 2,000 points. Measured on MNIST, Fashion-MNIST, C. elegans, 20 Newsgroups and
 # Wikipedia (Qwen3 embeddings) from 5k to 7M points: the best window is 10-20%
 # of n up to about 1M points, then stays near 35k-350k. Windows much below
 # that (a few thousand points at millions of points) lose long-range
 # repulsion and fragment the layout. That study used negatives clustered in
-# about 2% of the window (the per-edge stream before Weyl sampling); sampling
-# the window evenly acts more strongly, and 10% with a 100k cap (from 15% and
-# 200k) restores the balance: recall@15 and within-class tearing at least as
-# good as before on MNIST 70k, fmnistX 700k and 2M, and wiki 2M.
+# about 2% of the window (the per-edge stream before Weyl sampling). Sampling
+# the window evenly acts more strongly at millions of points, so the ceiling
+# is 100k (was 200k): recall@15 up and within-class tearing down against the
+# old sampler on fmnistX 2M and wiki 2M. Below the ceiling the fraction stays
+# 15%: on 18k-117k real data (Fashion-MNIST, 20 Newsgroups, arXiv) 10% cut
+# tearing but cost 0.5-1 point of recall and 10-NN accuracy, while 15% keeps
+# both at or above the old sampler's.
 NEGATIVE_SELECTION_PARAMS = {
-    "c": 0.1,
+    "c": 0.15,
     "beta": 0.0,
     "floor": 1_000,
     "ceiling": 100_000,
