@@ -44,7 +44,10 @@ from umap.utils import (
 )
 from umap.spectral import spectral_layout, tswspectral_layout
 from umap.layouts import (
+    VERTEX_ORDER_MIN_SIZE,
+    hierarchy_vertex_order,
     optimize_layout_euclidean,
+    rcm_vertex_order,
     optimize_layout_generic,
     optimize_layout_inverse,
     resolve_negative_selection_range,
@@ -1921,6 +1924,7 @@ def simplicial_set_embedding(
 
     graph.eliminate_zeros()
 
+    vertex_hierarchy = None
     if isinstance(init, str) and init == "random":
         embedding = random_state.uniform(
             low=-10.0, high=10.0, size=(graph.shape[0], n_components)
@@ -1979,6 +1983,8 @@ def simplicial_set_embedding(
         )
     elif isinstance(init, str) and init == "recursive":
         # Use label propagation initialization
+        if not compatibility_layout and not densmap:
+            vertex_hierarchy = []
         embedding = recursive_init(
             graph.tocsr() if compatibility_layout else graph,
             data,
@@ -1990,6 +1996,7 @@ def simplicial_set_embedding(
             coarsening_ratio=recursive_coarsening_ratio,
             coarse_layout_weights=coarse_layout_weights,
             coarsen_on_layout_weights=coarsen_on_layout_weights,
+            _hierarchy=vertex_hierarchy,
             **_validate_recursive_init_kwds(recursive_init_kwds),
         )
     else:
@@ -2104,6 +2111,17 @@ def simplicial_set_embedding(
         else:
             if verbose:
                 print(ts() + f" Using {optimizer} layout optimizer")
+            # Renumber vertices so the attractive gathers stay local (see
+            # umap.layouts.VERTEX_ORDER_MIN_SIZE): from the recursive init's
+            # coarsening hierarchy when there is one, else by reverse
+            # Cuthill-McKee on the layout graph.
+            vertex_order = None
+            if not densmap and graph.shape[0] >= VERTEX_ORDER_MIN_SIZE:
+                if vertex_hierarchy:
+                    vertex_order = hierarchy_vertex_order(vertex_hierarchy)
+                else:
+                    vertex_order = rcm_vertex_order(graph.indptr, graph.indices)
+            vertex_hierarchy = None
             embedding = optimize_layout_euclidean(
                 embedding,
                 embedding,
@@ -2139,6 +2157,7 @@ def simplicial_set_embedding(
                 negative_sample_scale_adaptation_samples=negative_sample_scale_adaptation_samples,
                 densmap=densmap,
                 _enable_l9=True,
+                _vertex_order=vertex_order,
             )
 
     else:

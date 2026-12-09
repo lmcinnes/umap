@@ -2056,6 +2056,133 @@ def _gather_rows(source, order, out):
             out[i, d] = source[order[i], d]
 
 
+# Vertex renumbering. The attractive pass gathers each active edge's target
+# row from the embedding; with the data's own (often arbitrary) vertex order
+# those gathers land anywhere in it, which dominates the layout at millions
+# of points. Which edges fire is known from the graph alone (an edge fires at
+# rate 1 / epochs_per_sample), so the vertices are renumbered from the graph
+# to make the CSR roughly block diagonal: a chunk of consecutive sources then
+# mostly reads rows of its own block. Negatives read the projection-ordered
+# window copy, so they do not depend on vertex numbering at all.
+VERTEX_ORDER_MIN_SIZE = 4096
+
+
+@numba.njit(parallel=True, cache=True)
+def _permute_csr_rows(indptr, indices, epochs_per_sample, data, perm, inverse, new_indptr):
+    """Relabel a CSR graph so new vertex ``i`` is old vertex ``perm[i]``.
+
+    Rows move with their vertex, column indices are mapped through
+    ``inverse`` and each row is re-sorted by its new column index, carrying
+    ``epochs_per_sample`` and ``data`` along.
+    """
+    n = perm.shape[0]
+    new_indices = np.empty_like(indices)
+    new_eps = np.empty_like(epochs_per_sample)
+    new_data = np.empty_like(data)
+    for row in numba.prange(n):
+        old = perm[row]
+        start = new_indptr[row]
+        old_start = indptr[old]
+        degree = indptr[old + 1] - old_start
+        for k in range(degree):
+            column = inverse[indices[old_start + k]]
+            eps = epochs_per_sample[old_start + k]
+            weight = data[old_start + k]
+            j = start + k
+            # Insertion sort by new column index (rows are short).
+            while j > start and new_indices[j - 1] > column:
+                new_indices[j] = new_indices[j - 1]
+                new_eps[j] = new_eps[j - 1]
+                new_data[j] = new_data[j - 1]
+                j -= 1
+            new_indices[j] = column
+            new_eps[j] = eps
+            new_data[j] = weight
+    return new_indices, new_eps, new_data
+
+
+def _permute_layout_graph(perm, csr_indptr, csr_indices, epochs_per_sample, csr_data):
+    """The layout graph and per-edge schedule under vertex order ``perm``.
+
+    Returns new (indptr, indices, epochs_per_sample, data) and the inverse
+    permutation (old vertex -> new position).
+    """
+    n = perm.shape[0]
+    perm = np.asarray(perm, dtype=np.int64)
+    inverse = np.empty(n, dtype=np.int64)
+    inverse[perm] = np.arange(n, dtype=np.int64)
+    degrees = np.diff(np.asarray(csr_indptr, dtype=np.int64))[perm]
+    new_indptr = np.zeros(n + 1, dtype=csr_indptr.dtype)
+    np.cumsum(degrees, out=new_indptr[1:])
+    nnz = csr_indices.shape[0]
+    if csr_data is not None and csr_data.shape[0] == nnz:
+        data = np.ascontiguousarray(csr_data)
+    else:
+        data = np.zeros(nnz, dtype=np.float32)
+    new_indices, new_eps, new_data = _permute_csr_rows(
+        np.asarray(csr_indptr),
+        np.ascontiguousarray(csr_indices),
+        np.ascontiguousarray(epochs_per_sample),
+        data,
+        perm,
+        inverse,
+        new_indptr,
+    )
+    return (
+        new_indptr,
+        new_indices,
+        new_eps,
+        None if csr_data is None else new_data,
+        inverse,
+    )
+
+
+def hierarchy_vertex_order(memberships):
+    """Vertex order that keeps every part of a nested partition contiguous.
+
+    ``memberships`` lists, finest level first, the part each vertex belongs to
+    at each level (as recorded by ``recursive_init``); every part must lie
+    inside one part of the next coarser level. Parts are ordered top-down:
+    the coarsest parts by id, then each level's parts by (parent's rank, id),
+    and finally vertices by (finest part's rank, vertex id). One sort per
+    level, each over that level's parts.
+    """
+    if len(memberships) == 0:
+        return None
+    coarsest = np.asarray(memberships[-1], dtype=np.int64)
+    rank = np.arange(int(coarsest.max()) + 1, dtype=np.int64)
+    for level in range(len(memberships) - 2, -1, -1):
+        member = np.asarray(memberships[level], dtype=np.int64)
+        parent_member = np.asarray(memberships[level + 1], dtype=np.int64)
+        n_parts = int(member.max()) + 1
+        # A part's parent is the coarser part of any of its vertices.
+        parent_of_part = np.zeros(n_parts, dtype=np.int64)
+        parent_of_part[member] = parent_member
+        key = rank[parent_of_part] * n_parts + np.arange(n_parts, dtype=np.int64)
+        order = np.argsort(key, kind="stable")
+        rank = np.empty(n_parts, dtype=np.int64)
+        rank[order] = np.arange(n_parts, dtype=np.int64)
+    finest = np.asarray(memberships[0], dtype=np.int64)
+    n = finest.shape[0]
+    key = rank[finest] * n + np.arange(n, dtype=np.int64)
+    return np.argsort(key, kind="stable")
+
+
+def rcm_vertex_order(csr_indptr, csr_indices):
+    """Reverse Cuthill-McKee order of the (symmetric) layout graph."""
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import reverse_cuthill_mckee
+
+    n = csr_indptr.shape[0] - 1
+    graph = csr_matrix(
+        (np.ones(csr_indices.shape[0], dtype=np.float32), csr_indices, csr_indptr),
+        shape=(n, n),
+    )
+    return np.asarray(
+        reverse_cuthill_mckee(graph, symmetric_mode=True), dtype=np.int64
+    )
+
+
 def _l9_table_key(
     a, b, gamma, negative_sample_scale, negative_selection_range, n_vertices
 ):
@@ -2527,6 +2654,7 @@ def optimize_layout_euclidean(
     negative_sample_scale_adaptation_samples=128,
     densmap=False,
     _enable_l9=True,
+    _vertex_order=None,
 ):
     """Improve an embedding using stochastic gradient descent to minimize the
     fuzzy set cross entropy between the 1-skeletons of the high dimensional
@@ -2631,6 +2759,63 @@ def optimize_layout_euclidean(
     embedding: array of shape (n_samples, n_components)
         The optimized embedding.
     """
+
+    if (
+        _vertex_order is not None
+        and optimizer in ("adam", "momentum")
+        and not densmap
+        and tail_embedding is head_embedding
+        and head_embedding.shape[0] == n_vertices
+        and csr_indptr is not None
+        and csr_indices is not None
+        and head_embedding.shape[0] >= VERTEX_ORDER_MIN_SIZE
+    ):
+        # Lay out a renumbered copy (see VERTEX_ORDER_MIN_SIZE) and map the
+        # result back. Vertex ids feed the negative-sample streams, so the
+        # result differs from the unpermuted run, but not in distribution.
+        perm = np.asarray(_vertex_order, dtype=np.int64)
+        if perm.shape[0] != n_vertices:
+            raise ValueError("_vertex_order must be a permutation of the vertices")
+        new_indptr, new_indices, new_eps, new_data, inverse = _permute_layout_graph(
+            perm, csr_indptr, csr_indices, epochs_per_sample, csr_data
+        )
+        permuted = np.ascontiguousarray(head_embedding[perm])
+        result = optimize_layout_euclidean(
+            permuted,
+            permuted,
+            None,
+            None,
+            n_epochs,
+            n_vertices,
+            new_eps,
+            a,
+            b,
+            rng_state,
+            gamma=gamma,
+            initial_alpha=initial_alpha,
+            negative_sample_rate=negative_sample_rate,
+            parallel=parallel,
+            verbose=verbose,
+            densmap_kwds=densmap_kwds,
+            tqdm_kwds=tqdm_kwds,
+            move_other=move_other,
+            csr_indptr=new_indptr,
+            csr_indices=new_indices,
+            csr_data=new_data,
+            optimizer=optimizer,
+            good_initialization=good_initialization,
+            random_state=random_state,
+            negative_selection_range=negative_selection_range,
+            negative_sample_scale=negative_sample_scale,
+            exclude_graph_neighbors=exclude_graph_neighbors,
+            negative_sample_scale_adaptation_samples=negative_sample_scale_adaptation_samples,
+            densmap=densmap,
+            _enable_l9=_enable_l9,
+        )
+        head_embedding[...] = permuted[inverse]
+        if isinstance(result, list):
+            return [snapshot[inverse] for snapshot in result]
+        return head_embedding
 
     dim = head_embedding.shape[1]
     negative_selection_range = resolve_negative_selection_range(

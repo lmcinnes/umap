@@ -1,0 +1,136 @@
+"""Vertex renumbering for the layout (graph-driven, block-diagonal CSR)."""
+
+import numpy as np
+import pytest
+import scipy.sparse as sp
+
+from umap import layouts
+from umap.umap_ import make_epochs_per_sample
+
+
+def _random_graph(n, k, seed=0):
+    rng = np.random.RandomState(seed)
+    rows = np.repeat(np.arange(n), k)
+    cols = rng.randint(0, n, n * k)
+    weights = rng.uniform(0.05, 1.0, n * k).astype(np.float32)
+    graph = sp.coo_matrix((weights, (rows, cols)), shape=(n, n)).tocsr()
+    graph = graph.maximum(graph.T).tocsr()
+    graph.setdiag(0)
+    graph.eliminate_zeros()
+    graph.sort_indices()
+    return graph
+
+
+def test_permute_layout_graph_round_trip():
+    graph = _random_graph(500, 6)
+    eps = make_epochs_per_sample(graph.data, 200)
+    perm = np.random.RandomState(1).permutation(500)
+    indptr, indices, new_eps, data, inverse = layouts._permute_layout_graph(
+        perm, graph.indptr, graph.indices, eps, graph.data
+    )
+    permuted = sp.csr_matrix((data, indices, indptr), shape=graph.shape)
+    expected = graph[perm][:, perm].tocsr()
+    expected.sort_indices()
+    np.testing.assert_array_equal(permuted.indptr, expected.indptr)
+    np.testing.assert_array_equal(permuted.indices, expected.indices)
+    np.testing.assert_array_equal(permuted.data, expected.data)
+    assert layouts._csr_rows_sorted(indptr, indices)
+    # epochs_per_sample travels with its edge.
+    eps_matrix = sp.csr_matrix((eps, graph.indices, graph.indptr), shape=graph.shape)
+    expected_eps = eps_matrix[perm][:, perm].tocsr()
+    expected_eps.sort_indices()
+    np.testing.assert_array_equal(new_eps, expected_eps.data)
+    np.testing.assert_array_equal(perm[inverse], np.arange(500))
+
+
+def test_hierarchy_vertex_order_keeps_parts_contiguous():
+    rng = np.random.RandomState(2)
+    n = 1000
+    fine = rng.randint(0, 200, n)
+    coarse_of_fine = rng.randint(0, 30, 200)
+    coarsest_of_coarse = rng.randint(0, 4, 30)
+    levels = [fine, coarse_of_fine[fine], coarsest_of_coarse[coarse_of_fine[fine]]]
+    order = layouts.hierarchy_vertex_order(levels)
+    np.testing.assert_array_equal(np.sort(order), np.arange(n))
+    for membership in levels:
+        ordered = membership[order]
+        # Each part appears as one run.
+        starts = np.flatnonzero(np.diff(ordered)) + 1
+        runs = np.split(ordered, starts)
+        assert len({run[0] for run in runs}) == len(runs)
+
+
+def _start_positions():
+    return np.random.RandomState(4).normal(scale=5.0, size=(5000, 2)).astype(np.float32)
+
+
+def _layout(order, epochs=30):
+    graph = _random_graph(5000, 8, seed=3)
+    eps = make_epochs_per_sample(graph.data, 200)
+    head = _start_positions()
+    result = layouts.optimize_layout_euclidean(
+        head, head, None, None, epochs, 5000, eps, 1.577, 0.895,
+        np.array([1, 2, 3], dtype=np.int64), parallel=True,
+        csr_indptr=graph.indptr, csr_indices=graph.indices, csr_data=graph.data,
+        random_state=np.random.RandomState(5), _vertex_order=order,
+    )
+    return head, result
+
+
+def test_identity_vertex_order_is_bit_identical():
+    head_plain, plain = _layout(None)
+    head_ordered, ordered = _layout(np.arange(5000))
+    np.testing.assert_array_equal(plain, ordered)
+    np.testing.assert_array_equal(head_plain, head_ordered)
+
+
+def test_vertex_order_maps_result_back():
+    perm = np.random.RandomState(6).permutation(5000)
+    head, result = _layout(perm, epochs=0)
+    # No epochs: every vertex comes back to its own start position, in place.
+    assert result is head
+    np.testing.assert_array_equal(result, _start_positions())
+
+
+def test_vertex_order_maps_snapshots_back():
+    perm = np.random.RandomState(6).permutation(5000)
+    head, snapshots = _layout(perm, epochs=[1, 2])
+    assert len(snapshots) == 2
+    np.testing.assert_array_equal(snapshots[-1], head)
+    # Two epochs move each vertex a little; mapped back, every snapshot row
+    # must still sit near that vertex's own start.
+    for snapshot in snapshots:
+        moved = np.linalg.norm(snapshot - _start_positions(), axis=1)
+        assert np.max(moved) < 5.0
+
+
+def test_rcm_vertex_order_is_a_permutation():
+    graph = _random_graph(800, 5)
+    order = layouts.rcm_vertex_order(graph.indptr, graph.indices)
+    np.testing.assert_array_equal(np.sort(order), np.arange(800))
+
+
+def test_fit_uses_recursive_init_hierarchy(monkeypatch):
+    from sklearn.datasets import make_blobs
+
+    from umap import UMAP
+    import umap.umap_ as umap_module
+
+    seen = {}
+    original = umap_module.optimize_layout_euclidean
+
+    def spy(*args, **kwargs):
+        seen["order"] = kwargs.get("_vertex_order")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(umap_module, "optimize_layout_euclidean", spy)
+    X, y = make_blobs(n_samples=6000, centers=6, n_features=10, random_state=0)
+    embedding = UMAP(n_epochs=50, compatibility_layout=False).fit_transform(X)
+    order = seen["order"]
+    assert order is not None
+    np.testing.assert_array_equal(np.sort(order), np.arange(6000))
+    # Blobs stay separated: nearest embedded neighbour shares the label.
+    from sklearn.neighbors import NearestNeighbors
+
+    ind = NearestNeighbors(n_neighbors=2).fit(embedding).kneighbors(embedding)[1][:, 1]
+    assert np.mean(y[ind] == y) > 0.99

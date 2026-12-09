@@ -947,6 +947,7 @@ def label_propagation_init(
     coarsen_on_layout_weights=True,
     label_propagation_share=0.1,
     layout_graph=None,
+    _hierarchy=None,
 ):
     """Recursively coarsen ``graph`` and lay it out, returning coordinates.
 
@@ -1082,6 +1083,10 @@ def label_propagation_init(
     # layout weights instead of the fuzzy-union graph.
     next_graph = layout_edges if coarsen_on_layout_weights else reduced_graph
     reduced_root_membership = labels[root_membership]
+    if _hierarchy is not None:
+        # Part of every original vertex at this level (finest level first);
+        # the layout uses it to renumber vertices (hierarchy_vertex_order).
+        _hierarchy.append(reduced_root_membership)
 
     if not np.all(subset_mask):
         sampled_map = base_reduction_map[subset_mask]
@@ -1130,6 +1135,7 @@ def label_propagation_init(
             coarsen_on_layout_weights=coarsen_on_layout_weights,
             label_propagation_share=label_propagation_share,
             layout_graph=reduced_layout_graph,
+            _hierarchy=_hierarchy,
         ).astype(np.float32)
         good_initialization = _good_initialization(
             reduced_init,
@@ -1239,6 +1245,7 @@ def recursive_init(
     coarse_layout_weights="transition",
     coarsen_on_layout_weights=True,
     label_propagation_share=0.1,
+    _hierarchy=None,
 ):
     """Initial UMAP coordinates from recursive label-propagation coarsening.
 
@@ -1336,6 +1343,7 @@ def recursive_init(
         random_state=random_state,
         verbose=verbose,
         root_membership=np.arange(graph.shape[0], dtype=np.int64),
+        _hierarchy=_hierarchy,
         recursive_parallel=recursive_parallel,
         curve_schedule=curve_schedule,
         good_initialization_policy=good_initialization_policy,
