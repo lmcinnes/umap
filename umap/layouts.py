@@ -2048,6 +2048,14 @@ def _run_euclidean_compatibility_epoch(
     )
 
 
+@numba.njit(parallel=True, cache=True)
+def _gather_rows(source, order, out):
+    """``out[i] = source[order[i]]`` for every row, in parallel."""
+    for i in numba.prange(order.shape[0]):
+        for d in range(source.shape[1]):
+            out[i, d] = source[order[i], d]
+
+
 def _l9_table_key(
     a, b, gamma, negative_sample_scale, negative_selection_range, n_vertices
 ):
@@ -2100,6 +2108,7 @@ _L9_SOURCE_CHUNK = 64
         "selection": numba.types.intp,
         "selection_step": numba.types.intp,
         "stream": numba.types.uint64,
+        "negative_row": numba.types.intp,
     },
 )
 def _l9_adam_source_gradient(
@@ -2128,12 +2137,20 @@ def _l9_adam_source_gradient(
     radial_table,
     hash_negatives,
     hash_key,
+    negative_positions,
+    use_window,
 ):
     """Accumulate one source's attractive and repulsive gradients for an epoch.
 
     With ``hash_negatives`` the window covers every reference point, so each
     negative is drawn directly from a counter-based hash stream (one per edge,
     keyed by ``hash_key``) instead of indexing a shuffled order array.
+
+    With ``use_window`` the hard-negative window is read from
+    ``negative_positions``, a copy of the reference embedding in
+    ``to_node_order`` (projection) order: a contiguous, cache-resident block
+    instead of a dependent ``to_node_order`` -> ``tail_embedding`` gather.
+    Otherwise ``negative_positions`` is ``tail_embedding`` itself.
     """
     current = head_embedding[from_node]
     range_start = get_range_limits(
@@ -2201,12 +2218,19 @@ def _l9_adam_source_gradient(
                         1442695040888963407
                     )
                     to_node = np.intp(_bounded_random(stream, n_vertices))
+                    negative_row = to_node
                 else:
                     selection += selection_step
                     if selection >= negative_selection_range:
                         selection -= negative_selection_range
                     # range_start + selection < n_vertices by construction.
-                    to_node = to_node_order[range_start + selection]
+                    negative_row = range_start + selection
+                    if use_window:
+                        if exclude_graph_neighbors:
+                            to_node = to_node_order[negative_row]
+                    else:
+                        to_node = to_node_order[negative_row]
+                        negative_row = to_node
                 if exclude_graph_neighbors:
                     if not transform_mode and to_node == from_node:
                         continue
@@ -2222,8 +2246,8 @@ def _l9_adam_source_gradient(
                         continue
 
                 if dim == 2:
-                    d0 = c0 - tail_embedding[to_node, 0]
-                    d1 = c1 - tail_embedding[to_node, 1]
+                    d0 = c0 - negative_positions[negative_row, 0]
+                    d1 = c1 - negative_positions[negative_row, 1]
                     dist_squared = d0 * d0
                     dist_squared += d1 * d1
                     if dist_squared > 0.0:
@@ -2248,7 +2272,7 @@ def _l9_adam_source_gradient(
                                 u0 += grad_coeff * d0 * scale
                                 u1 += grad_coeff * d1 * scale
                 else:
-                    other = tail_embedding[to_node]
+                    other = negative_positions[negative_row]
                     dist_squared = rdist(current, other)
                     if dist_squared > 0.0:
                         coeff = _l9_lookup(dist_squared, radial_table, 9)
@@ -2284,7 +2308,7 @@ def _l9_adam_source_gradient(
 
 
 @numba.njit(
-    "void(f4[:, ::1], f4[:, ::1], i4[::1], i4[::1], i8, f8[::1], f8, f8, f8, i8, f8, f8[::1], f8[::1], f8[::1], i8, f4[:, ::1], f4[:, ::1], f4[:, ::1], f8, f8, i4[::1], i4[::1], i4[::1], i8, i8, f8, b1, f8[::1], i8, i8)",
+    "void(f4[:, ::1], f4[:, ::1], i4[::1], i4[::1], i8, f8[::1], f8, f8, f8, i8, f8, f8[::1], f8[::1], f8[::1], i8, f4[:, ::1], f4[:, ::1], f4[:, ::1], f8, f8, i4[::1], i4[::1], i4[::1], i8, i8, f8, b1, f8[::1], i8, i8, f4[:, ::1])",
     fastmath=FASTMATH_FLAGS,
     parallel=True,
     cache=True,
@@ -2338,7 +2362,15 @@ def _l9_single_epoch_adam(
     radial_table=None,
     n_workers=1,
     negative_hash_key=-1,
+    window_positions=None,
 ):
+    """One Adam epoch of the radial-table (l9) kernel.
+
+    ``window_positions`` holds ``tail_embedding[to_node_order]`` (filled by
+    ``_gather_rows`` for the current order) when the hard-negative window is
+    active; pass an empty ``(0, dim)`` array to read negatives through
+    ``to_node_order`` instead. Both read the same values.
+    """
     n_from_vertices = csr_indptr.shape[0] - 1
     # At least 200 candidates, but never more than the reference embedding
     # holds; otherwise the window start would be negative (out-of-bounds).
@@ -2350,6 +2382,12 @@ def _l9_single_epoch_adam(
     transform_mode = from_node_order.shape[0] != to_node_order.shape[0]
     hash_negatives = negative_hash_key >= 0 and negative_selection_range >= n_vertices
     hash_key = _splitmix64(np.uint64(max(0, negative_hash_key)))
+    use_window = (
+        not hash_negatives
+        and window_positions.shape[0] == tail_embedding.shape[0]
+        and window_positions.shape[0] > 0
+    )
+    negative_positions = window_positions if use_window else tail_embedding
     # Within a single block the gradient pass only reads the embeddings, and
     # each source writes only its own update row and edge counters, so the
     # visiting order cannot change the result. Visiting sources in memory
@@ -2395,6 +2433,8 @@ def _l9_single_epoch_adam(
                             radial_table,
                             hash_negatives,
                             hash_key,
+                            negative_positions,
+                            use_window,
                         )
         else:
             for raw_idx in numba.prange(block_start, block_end):
@@ -2428,6 +2468,8 @@ def _l9_single_epoch_adam(
                     radial_table,
                     hash_negatives,
                     hash_key,
+                    negative_positions,
+                    use_window,
                 )
 
         for raw_idx in numba.prange(block_start, block_end):
@@ -2725,6 +2767,7 @@ def optimize_layout_euclidean(
     _l9_key = None
     _l9_table = None
     _new_key = None
+    window_positions = np.zeros((0, dim), dtype=np.float32)
     negative_hash_key = (
         random_state.randint(np.iinfo(np.int64).max, dtype=np.int64)
         if optimizer == "adam"
@@ -3003,6 +3046,12 @@ def optimize_layout_euclidean(
                     if _l9_key != _new_key:
                         _l9_table = _l9_make_table(*_new_key, 9)
                         _l9_key = _new_key
+                    if negative_selection_range_schedule[n] < n_vertices:
+                        if window_positions.shape[0] != tail_embedding.shape[0]:
+                            window_positions = np.empty_like(tail_embedding)
+                        _gather_rows(tail_embedding, to_node_order, window_positions)
+                    elif window_positions.shape[0] != 0:
+                        window_positions = np.zeros((0, dim), dtype=np.float32)
                     _l9_single_epoch_adam(
                         head_embedding,
                         tail_embedding,
@@ -3034,6 +3083,7 @@ def optimize_layout_euclidean(
                         radial_table=_l9_table,
                         n_workers=numba.get_num_threads(),
                         negative_hash_key=negative_hash_key,
+                        window_positions=window_positions,
                     )
                 else:
                     optimize_layout_euclidean_single_epoch_adam(

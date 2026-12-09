@@ -173,6 +173,52 @@ def test_l9_single_block_result_ignores_source_order(dim, hash_key):
                 dim, 1.0, epochs_per_negative, next_negative, next_sample, epoch,
                 updates, adam_m, adam_v, 0.9, 0.99, order, identity, identity,
                 n, n, 1.0, False, table, n_workers, hash_key,
+                np.zeros((0, dim), dtype=np.float32),
+            )
+            updates[:] = 0.0
+        results.append(e)
+    assert not np.array_equal(results[0], embedding)
+    np.testing.assert_array_equal(results[0], results[1])
+
+
+@pytest.mark.parametrize("exclude", [False, True])
+@pytest.mark.parametrize("dim", [2, 3])
+def test_l9_window_copy_matches_indirect_negatives(dim, exclude):
+    # Reading the hard-negative window from a projection-ordered copy of the
+    # embedding must give exactly the indirect to_node_order result.
+    rng = np.random.RandomState(5)
+    n, k, window = 3000, 8, 400
+    embedding = rng.normal(scale=3.0, size=(n, dim)).astype(np.float32)
+    indices = np.sort(
+        np.stack([rng.choice(n, k, replace=False) for _ in range(n)]), axis=1
+    ).astype(np.int32).ravel()
+    indptr = np.arange(0, n * k + 1, k, dtype=np.int32)
+    epochs_per_sample = rng.uniform(1.0, 3.0, n * k)
+    epochs_per_negative = epochs_per_sample / 5.0 * 1.5
+    table = layouts._l9_make_table(1.577, 0.895, 1.0, window / n, 9)
+    identity = np.arange(n, dtype=np.int32)
+    results = []
+    for use_window in (False, True):
+        e = embedding.copy()
+        next_negative = epochs_per_negative.copy()
+        next_sample = epochs_per_sample.copy()
+        updates = np.zeros((n, dim), dtype=np.float32)
+        adam_m = np.zeros((n, dim), dtype=np.float32)
+        adam_v = np.zeros((n, dim), dtype=np.float32)
+        projection_state = np.random.RandomState(11)
+        for epoch in range(4):
+            order, ranks = layouts._projection_order_and_source_ranks(
+                e, e, projection_state
+            )
+            positions = np.zeros((0, dim), dtype=np.float32)
+            if use_window:
+                positions = np.empty_like(e)
+                layouts._gather_rows(e, order, positions)
+            layouts._l9_single_epoch_adam(
+                e, e, indptr, indices, n, epochs_per_sample, 1.577, 0.895, 1.0,
+                dim, 1.0, epochs_per_negative, next_negative, next_sample, epoch,
+                updates, adam_m, adam_v, 0.9, 0.99, identity, order, ranks,
+                n, window, -1.0, exclude, table, 4, -1, positions,
             )
             updates[:] = 0.0
         results.append(e)
