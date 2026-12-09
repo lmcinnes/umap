@@ -2325,6 +2325,54 @@ def _permute_csr_rows(indptr, indices, epochs_per_sample, data, perm, inverse, n
     return new_indices, new_eps, new_data
 
 
+@numba.njit(parallel=True, cache=True)
+def _permute_csr_rows_to_rates(indptr, indices, epochs_per_sample, perm, inverse, new_indptr):
+    """``_permute_csr_rows`` that converts each edge's epochs_per_sample to its
+    fixed-point firing rate on the way (``_firing_rate_of``) and drops the
+    edge weights: what the radial-table kernel reads, without float64 copies.
+    """
+    n = perm.shape[0]
+    new_indices = np.empty_like(indices)
+    new_rates = np.empty(indices.shape[0], dtype=np.uint32)
+    for row in numba.prange(n):
+        old = perm[row]
+        start = new_indptr[row]
+        old_start = indptr[old]
+        degree = indptr[old + 1] - old_start
+        for k in range(degree):
+            column = inverse[indices[old_start + k]]
+            rate = _firing_rate_of(epochs_per_sample[old_start + k])
+            j = start + k
+            while j > start and new_indices[j - 1] > column:
+                new_indices[j] = new_indices[j - 1]
+                new_rates[j] = new_rates[j - 1]
+                j -= 1
+            new_indices[j] = column
+            new_rates[j] = rate
+    return new_indices, new_rates
+
+
+def _permute_layout_graph_to_rates(perm, csr_indptr, csr_indices, epochs_per_sample):
+    """Renumbered graph as the radial-table kernel reads it: (indptr, indices,
+    fixed-point firing rates) and the inverse permutation."""
+    n = perm.shape[0]
+    perm = np.asarray(perm, dtype=np.int64)
+    inverse = np.empty(n, dtype=np.int64)
+    inverse[perm] = np.arange(n, dtype=np.int64)
+    degrees = np.diff(np.asarray(csr_indptr, dtype=np.int64))[perm]
+    new_indptr = np.zeros(n + 1, dtype=csr_indptr.dtype)
+    np.cumsum(degrees, out=new_indptr[1:])
+    new_indices, new_rates = _permute_csr_rows_to_rates(
+        np.asarray(csr_indptr),
+        np.ascontiguousarray(csr_indices),
+        np.ascontiguousarray(epochs_per_sample),
+        perm,
+        inverse,
+        new_indptr,
+    )
+    return new_indptr, new_indices, new_rates, inverse
+
+
 def _permute_layout_graph(perm, csr_indptr, csr_indices, epochs_per_sample, csr_data):
     """The layout graph and per-edge schedule under vertex order ``perm``.
 
@@ -2451,16 +2499,20 @@ _FIRING_RATE_ONE = np.uint64(1 << _FIRING_RATE_BITS)
 _FIRING_RATE_MASK = np.uint64((1 << _FIRING_RATE_BITS) - 1)
 
 
+@numba.njit(inline="always")
+def _firing_rate_of(epochs_per_sample):
+    """Fixed-point firing rate of an edge (see _FIRING_RATE_ONE)."""
+    # epochs_per_sample >= 1 (at most one firing per epoch); edges that never
+    # fire are marked by a non-positive value.
+    if epochs_per_sample <= 0.0:
+        return np.uint32(0)
+    return np.uint32(np.ceil(min(1.0, 1.0 / epochs_per_sample) * 2147483648.0))
+
+
 @numba.njit(parallel=True, cache=True)
 def _fill_firing_rates(epochs_per_sample, firing_rates):
     for k in numba.prange(epochs_per_sample.shape[0]):
-        eps = epochs_per_sample[k]
-        # epochs_per_sample >= 1 (at most one firing per epoch); edges that
-        # never fire are marked by a non-positive value.
-        if eps <= 0.0:
-            firing_rates[k] = np.uint32(0)
-        else:
-            firing_rates[k] = np.uint32(np.ceil(min(1.0, 1.0 / eps) * 2147483648.0))
+        firing_rates[k] = _firing_rate_of(epochs_per_sample[k])
 
 
 def _edge_firing_rates(epochs_per_sample):
@@ -2468,6 +2520,12 @@ def _edge_firing_rates(epochs_per_sample):
     firing_rates = np.empty(epochs_per_sample.shape[0], dtype=np.uint32)
     _fill_firing_rates(np.ascontiguousarray(epochs_per_sample), firing_rates)
     return firing_rates
+
+
+def _epochs_per_sample_from_rates(firing_rates):
+    """epochs_per_sample for fixed-point firing rates (-1 where they never fire)."""
+    rates = firing_rates.astype(np.float64)
+    return np.where(rates > 0.0, float(_FIRING_RATE_ONE) / np.maximum(rates, 1.0), -1.0)
 
 
 @numba.njit(inline="always")
@@ -3010,6 +3068,7 @@ def optimize_layout_euclidean(
     densmap=False,
     _enable_radial_tables=True,
     _vertex_order=None,
+    _firing_rates=None,
 ):
     """Improve an embedding using stochastic gradient descent to minimize the
     fuzzy set cross entropy between the 1-skeletons of the high dimensional
@@ -3131,9 +3190,20 @@ def optimize_layout_euclidean(
         perm = np.asarray(_vertex_order, dtype=np.int64)
         if perm.shape[0] != n_vertices:
             raise ValueError("_vertex_order must be a permutation of the vertices")
-        new_indptr, new_indices, new_eps, new_data, inverse = _permute_layout_graph(
-            perm, csr_indptr, csr_indices, epochs_per_sample, csr_data
-        )
+        new_rates = None
+        if optimizer == "adam" and _enable_radial_tables:
+            # The radial-table kernel reads only targets and firing rates:
+            # permute straight into those (no float64 epochs_per_sample or
+            # edge-weight copies; 1.8 GB less at 7M points).
+            new_indptr, new_indices, new_rates, inverse = _permute_layout_graph_to_rates(
+                perm, csr_indptr, csr_indices, epochs_per_sample
+            )
+            new_eps = None
+            new_data = None
+        else:
+            new_indptr, new_indices, new_eps, new_data, inverse = _permute_layout_graph(
+                perm, csr_indptr, csr_indices, epochs_per_sample, csr_data
+            )
         permuted = np.ascontiguousarray(head_embedding[perm])
         result = optimize_layout_euclidean(
             permuted,
@@ -3166,6 +3236,7 @@ def optimize_layout_euclidean(
             negative_sample_scale_adaptation_samples=negative_sample_scale_adaptation_samples,
             densmap=densmap,
             _enable_radial_tables=_enable_radial_tables,
+            _firing_rates=new_rates,
         )
         head_embedding[...] = permuted[inverse]
         if isinstance(result, list):
@@ -3220,8 +3291,16 @@ def optimize_layout_euclidean(
         and head_embedding.shape[0] > 1024
         and csr_indices is not None
     )
+    if _firing_rates is not None and epochs_per_sample is None:
+        if not stateless_schedule:
+            # Only the radial-table path runs on firing rates alone.
+            epochs_per_sample = _epochs_per_sample_from_rates(_firing_rates)
     if stateless_schedule:
-        edge_firing_rates = _edge_firing_rates(epochs_per_sample)
+        edge_firing_rates = (
+            _firing_rates
+            if _firing_rates is not None
+            else _edge_firing_rates(epochs_per_sample)
+        )
         epochs_per_negative_sample = None
         epoch_of_next_negative_sample = None
         epoch_of_next_sample = None
@@ -3644,6 +3723,10 @@ def optimize_layout_euclidean(
                     if stateless_schedule:
                         # Table ineligible this epoch: hand the general kernel
                         # the equivalent stateful schedule for this epoch.
+                        if epochs_per_sample is None:
+                            epochs_per_sample = _epochs_per_sample_from_rates(
+                                edge_firing_rates
+                            )
                         (
                             epochs_per_negative_sample,
                             epoch_of_next_negative_sample,

@@ -134,3 +134,22 @@ def test_fit_uses_recursive_init_hierarchy(monkeypatch):
 
     ind = NearestNeighbors(n_neighbors=2).fit(embedding).kneighbors(embedding)[1][:, 1]
     assert np.mean(y[ind] == y) > 0.99
+
+
+def test_permute_to_rates_matches_permute_then_convert():
+    graph = _random_graph(700, 6, seed=11)
+    eps = make_epochs_per_sample(graph.data, 200)
+    perm = np.random.RandomState(12).permutation(700)
+    indptr, indices, new_eps, _, inverse = layouts._permute_layout_graph(
+        perm, graph.indptr, graph.indices, eps, graph.data
+    )
+    r_indptr, r_indices, rates, r_inverse = layouts._permute_layout_graph_to_rates(
+        perm, graph.indptr, graph.indices, eps
+    )
+    np.testing.assert_array_equal(r_indptr, indptr)
+    np.testing.assert_array_equal(r_indices, indices)
+    np.testing.assert_array_equal(r_inverse, inverse)
+    np.testing.assert_array_equal(rates, layouts._edge_firing_rates(new_eps))
+    # And back: epochs_per_sample recovered from rates fires on the same epochs.
+    recovered = layouts._edge_firing_rates(layouts._epochs_per_sample_from_rates(rates))
+    assert np.max(np.abs(recovered.astype(np.int64) - rates.astype(np.int64))) <= 1
