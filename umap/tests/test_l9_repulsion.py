@@ -301,3 +301,45 @@ def test_l9_stateful_schedule_at_agrees_with_firing():
             [layouts._l9_firing(np.float64(r), n) > 0 for r in edges["rate"]]
         )
         assert np.mean(due != fires) < 1e-3
+
+
+@pytest.mark.parametrize("exclude", [False, True])
+@pytest.mark.parametrize("hash_key", [-1, 99])
+def test_l9_batched_source_matches_scalar(hash_key, exclude):
+    # The prefetching 2-D path (used from L9_PREFETCH_MIN_SIZE points) must
+    # give the scalar path's gradient up to summation order.
+    rng = np.random.RandomState(9)
+    n, window = 3000, 500
+    embedding, indptr, edges = _random_l9_graph(rng, n, 12, 2)
+    table = layouts._l9_make_table(1.577, 0.895, 1.0, window / n, 9)
+    order, ranks = layouts._projection_order_and_source_ranks(
+        embedding, embedding, np.random.RandomState(2)
+    )
+    positions = np.empty_like(embedding)
+    layouts._gather_rows(embedding, order, positions)
+    selection_range = n if hash_key >= 0 else window
+    use_window = hash_key < 0
+    negative_positions = positions if use_window else embedding
+    hash_negatives = hash_key >= 0
+    key = layouts._splitmix64(np.uint64(max(0, hash_key)))
+    scalar = np.zeros((n, 2), dtype=np.float32)
+    batched = np.zeros((n, 2), dtype=np.float32)
+    positive_rows = np.empty(64, dtype=np.intp)
+    negative_rows = np.empty(64 * 5, dtype=np.intp)
+    for epoch in (2, 3, 7):
+        for source in range(n):
+            common = (
+                source, embedding, embedding, indptr, edges, n, 1.577, 0.895, 1.0,
+            )
+            layouts._l9_adam_source_gradient(
+                *common, 2, 5 / 1.5, epoch, scalar, order, ranks, selection_range,
+                window / n, False, exclude, table, hash_negatives, key,
+                negative_positions, use_window,
+            )
+            layouts._l9_source_gradient_2d(
+                *common, 5 / 1.5, epoch, batched, order, ranks, selection_range,
+                window / n, False, exclude, table, hash_negatives, key,
+                negative_positions, use_window, positive_rows, negative_rows,
+            )
+        assert np.abs(scalar).max() > 0
+        np.testing.assert_allclose(batched, scalar, rtol=1e-4, atol=1e-5)
