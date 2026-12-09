@@ -7,15 +7,23 @@ Changes since 0.6.0
 -------------------
 
 * ``negative_selection_range`` now defaults to ``"auto"``, which sizes the
-  hard-negative window from the data: 15% of the points, at least 1,000 and
-  at most 200,000. Hard negatives are now used from about 2,000 points
+  hard-negative window from the data: 10% of the points, at least 1,000 and
+  at most 100,000. Hard negatives are now used from about 2,000 points
   instead of only above 200,000, which improves neighbor preservation and
-  reduces tearing on mid-sized datasets. Layouts of datasets above about
-  1.33 million points are unchanged. The parameter also accepts an absolute
-  count (int) or a fraction of the data (a float in (0, 1]; ``1.0`` switches
-  hard negatives off). This affects only the new pipeline
+  reduces tearing on mid-sized datasets. The parameter also accepts an
+  absolute count (int) or a fraction of the data (a float in (0, 1]; ``1.0``
+  switches hard negatives off). This affects only the new pipeline
   (``compatibility_layout=False``); the compatibility layout and DensMAP are
   unchanged.
+* The new pipeline's Adam layout is substantially faster, most of all on
+  large datasets: about 1.6x at 70,000 points, 2x at 700,000 and 4-6x at
+  2-7 million on an Apple M2 Max, and it uses less memory. Vertices are
+  renumbered from the graph for memory locality, the sampling schedule is
+  computed rather than stored, and memory reads are prefetched. Negative
+  samples are now spread evenly over each point's window (they used to
+  cluster in a small part of it), so layouts differ slightly from earlier
+  versions: with the window default above, neighbor preservation is a
+  little higher and tearing no worse.
 
 What's new in 0.6
 -----------------

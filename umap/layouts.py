@@ -25,17 +25,21 @@ GENERIC_NEGATIVE_SEARCH_MAX_CANDIDATES = 4
 # max_fraction * n. beta = 0 keeps the window a fixed fraction of n, beta = 1
 # keeps it a fixed size. ceiling=None means no upper bound.
 #
-# Default: 15% of n, at least 1,000 and at most 200,000 points, off below about
+# Default: 10% of n, at least 1,000 and at most 100,000 points, off below about
 # 2,000 points. Measured on MNIST, Fashion-MNIST, C. elegans, 20 Newsgroups and
 # Wikipedia (Qwen3 embeddings) from 5k to 7M points: the best window is 10-20%
 # of n up to about 1M points, then stays near 35k-350k. Windows much below
 # that (a few thousand points at millions of points) lose long-range
-# repulsion and fragment the layout.
+# repulsion and fragment the layout. That study used negatives clustered in
+# about 2% of the window (the per-edge stream before Weyl sampling); sampling
+# the window evenly acts more strongly, and 10% with a 100k cap (from 15% and
+# 200k) restores the balance: recall@15 and within-class tearing at least as
+# good as before on MNIST 70k, fmnistX 700k and 2M, and wiki 2M.
 NEGATIVE_SELECTION_PARAMS = {
-    "c": 0.15,
+    "c": 0.1,
     "beta": 0.0,
     "floor": 1_000,
-    "ceiling": 200_000,
+    "ceiling": 100_000,
     "max_fraction": 0.5,
 }
 # Below this size, waking numba threads costs more than a serial np.argsort.
