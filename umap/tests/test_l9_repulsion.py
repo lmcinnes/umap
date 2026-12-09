@@ -138,7 +138,12 @@ def test_l9_table_matches_direct_repulsion(traced_layout, optimizer, n_component
     step_direct = direct - start
     step_tabled = tabled - start
     assert np.abs(step_direct).max() > 0
-    np.testing.assert_allclose(step_tabled, step_direct, rtol=1e-3, atol=1e-5)
+    # Absolute tolerance relative to the step scale: a coordinate whose
+    # gradient nearly cancels turns the table's 1e-4 relative error per term
+    # into a large relative error of a tiny step.
+    np.testing.assert_allclose(
+        step_tabled, step_direct, rtol=1e-3, atol=1e-3 * np.abs(step_direct).max()
+    )
 
 
 def _random_l9_graph(rng, n, k, dim):
@@ -279,7 +284,7 @@ def test_l9_stateless_schedule_matches_stateful():
     stateless_negatives = np.zeros_like(negatives)
     for n in range(n_epochs):
         for k in range(edges.shape[0]):
-            count = layouts._l9_firing(np.float64(edges[k]["rate"]), n)
+            count = layouts._l9_firing(edges[k]["r31"], n)
             if count:
                 stateless_fired[n, k] = True
                 stateless_negatives[k] += layouts._l9_negatives_for_firing(count, 5 / 1.5)
@@ -299,7 +304,7 @@ def test_l9_stateful_schedule_at_agrees_with_firing():
         _, _, next_sample = layouts._stateful_schedule_at(epochs_per_sample, 5.0, n)
         due = next_sample <= n
         fires = np.array(
-            [layouts._l9_firing(np.float64(r), n) > 0 for r in edges["rate"]]
+            [layouts._l9_firing(r, n) > 0 for r in edges["r31"]]
         )
         assert np.mean(due != fires) < 1e-3
 
@@ -323,44 +328,44 @@ def test_l9_attraction_table_matches_direct(b):
 
 
 _MASK64 = (1 << 64) - 1
+_MASK32 = (1 << 32) - 1
 
 
 def _reference_source_gradient(
     source, embedding, indptr, edges, n, epoch, a, b, gamma, rate_ratio, order, ranks,
-    selection_range, scaling, exclude, table, attraction_table, hash_key,
+    selection_range, scaling, exclude, table, attraction_table, hash_key, hash_negatives,
     negative_positions, use_window,
 ):
-    """Plain-Python statement of the l9 event sequence and forces."""
+    """Plain-Python statement of the l9 sampling and forces for one source."""
     dim = embedding.shape[1]
-    hash_negatives = hash_key is not None
-    start = layouts.get_range_limits(ranks[source], selection_range, n)
     lo, hi = indptr[source], indptr[source + 1]
-    row_targets = edges["to"][lo:hi]
-    positives, negatives = [], []
+    row_targets = set(int(t) for t in edges["to"][lo:hi])
+    positives, total = [], 0
     for e in range(lo, hi):
-        fired = layouts._l9_firing(np.float64(edges[e]["rate"]), epoch)
-        if fired == 0:
+        r31 = int(edges[e]["r31"])
+        if epoch < 1 or (epoch * r31) % (1 << 31) >= r31:
             continue
         positives.append(int(edges[e]["to"]))
-        count = layouts._l9_negatives_for_firing(fired, rate_ratio)
-        stream = int(layouts._splitmix64(np.uint64(
-            (int(hash_key) ^ ((e * 0xD1B54A32D192ED03) & _MASK64)) & _MASK64
-        ))) if hash_negatives else 0
-        selection, step = (e * epoch) % selection_range, e % selection_range
-        for _ in range(count):
-            if hash_negatives:
-                stream = (stream * 6364136223846793005 + 1442695040888963407) & _MASK64
-                row = ((stream >> 32) * n) >> 32
-                node = row
-            else:
-                selection = (selection + step) % selection_range
-                row = start + selection
-                node = int(order[row])
-                if not use_window:
-                    row = node
-            if exclude and (node == source or node in row_targets):
-                continue
-            negatives.append(row)
+        total += layouts._l9_negatives_for_firing((epoch * r31) >> 31, rate_ratio)
+    if hash_negatives:
+        start, span = 0, n
+    else:
+        start, span = layouts.get_range_limits(ranks[source], selection_range, n), selection_range
+    x = int(layouts._splitmix64(np.uint64(
+        int(hash_key)
+        ^ ((source * 0x9E3779B97F4A7C15) & _MASK64)
+        ^ ((epoch * 0xD1B54A32D192ED03) & _MASK64)
+    )))
+    negatives = []
+    for _ in range(total):
+        x = (x + 0x9E3779B9) & _MASK32
+        row = start + ((x * span) >> 32)
+        node = row if hash_negatives else int(order[row])
+        if not hash_negatives and not use_window:
+            row = node
+        if exclude and (node == source or node in row_targets):
+            continue
+        negatives.append(row)
     attraction = -2.0 * a * b
     gradient = np.zeros(dim, dtype=np.float32)
     current = embedding[source]
@@ -376,13 +381,13 @@ def _reference_source_gradient(
             np.float32(np.dot(delta, delta)), table, scaling, gamma, a, b
         )
         gradient += np.float32(coeff) * delta
-    return gradient
+    return gradient, len(positives), len(negatives)
 
 
+@pytest.mark.parametrize("mode", ["window", "indirect", "hash"])
 @pytest.mark.parametrize("exclude", [False, True])
-@pytest.mark.parametrize("hash_key", [None, 99])
 @pytest.mark.parametrize("dim", [2, 3])
-def test_l9_source_gradient_matches_reference(dim, hash_key, exclude):
+def test_l9_source_matches_reference(dim, exclude, mode):
     rng = np.random.RandomState(9)
     n, window, a, b, gamma, rate_ratio = 1200, 300, 1.577, 0.895, 1.0, 5 / 1.5
     embedding, indptr, edges = _random_l9_graph(rng, n, 12, dim)
@@ -392,32 +397,57 @@ def test_l9_source_gradient_matches_reference(dim, hash_key, exclude):
     order, ranks = layouts._projection_order_and_source_ranks(
         embedding, embedding, np.random.RandomState(2)
     )
-    use_window = hash_key is None
+    hash_negatives = mode == "hash"
+    use_window = mode == "window"
     positions = np.empty_like(embedding)
     layouts._gather_rows(embedding, order, positions)
     negative_positions = positions if use_window else embedding
-    selection_range = window if use_window else n
-    key = np.uint64(layouts._splitmix64(np.uint64(hash_key or 0)))
+    selection_range = n if hash_negatives else window
+    key = np.uint64(layouts._splitmix64(np.uint64(99)))
     slots = int(np.floor(rate_ratio)) + 1
-    scratch = (
-        np.empty(64, np.intp), np.empty(64, np.int64), np.empty(64, np.intp),
-        np.empty(64 * slots, np.intp),
-    )
+    fired_edges = np.empty(64, np.intp)
+    positive_rows = np.empty(64, np.intp)
+    negative_rows = np.empty(64 * slots, np.intp)
     for epoch in (0, 2, 3, 7):
         updates = np.zeros((n, dim), dtype=np.float32)
         for source in range(0, n, 7):
-            layouts._l9_source_gradient(
-                source, embedding, embedding, indptr, edges, a, b, gamma,
-                rate_ratio, epoch, updates, order, ranks, selection_range,
-                scaling, False, exclude, table, attraction_table, not use_window, key,
-                negative_positions, use_window, *scratch,
+            n_pos, n_neg = layouts._l9_resolve_source(
+                source, embedding, indptr, edges, rate_ratio, epoch, order, ranks,
+                selection_range, False, exclude, hash_negatives, key,
+                negative_positions, use_window, fired_edges, positive_rows,
+                negative_rows,
             )
-            expected = _reference_source_gradient(
+            layouts._l9_source_forces(
+                source, embedding, embedding, a, b, gamma, updates, scaling, table,
+                attraction_table, negative_positions, n_pos, n_neg, positive_rows,
+                negative_rows,
+            )
+            expected, e_pos, e_neg = _reference_source_gradient(
                 source, embedding, indptr, edges, n, epoch, a, b, gamma, rate_ratio,
                 order, ranks, selection_range, scaling, exclude, table,
-                attraction_table, None if use_window else key, negative_positions,
-                use_window,
+                attraction_table, key, hash_negatives, negative_positions, use_window,
             )
+            assert (n_pos, n_neg) == (e_pos, e_neg)
             np.testing.assert_allclose(updates[source], expected, rtol=1e-4, atol=1e-5)
         if epoch:
             assert np.abs(updates).max() > 0
+
+
+def test_l9_weyl_negatives_cover_the_window_evenly():
+    # A source's negatives are quantiles x / 2^32 of a golden-ratio sequence:
+    # any 25 consecutive ones leave no gap wider than about a fifth of the
+    # window, and the epoch-to-epoch starts are well mixed.
+    step, span = 0x9E3779B9, 100_000
+    for seed in (0, 12345, 2**31 + 7):
+        x, rows = seed & _MASK32, []
+        for _ in range(25):
+            x = (x + step) & _MASK32
+            rows.append((x * span) >> 32)
+        gaps = np.diff(np.sort(np.concatenate([[0], rows, [span]])))
+        assert gaps.max() < 0.2 * span
+    starts = [
+        int(layouts._splitmix64(np.uint64(((7 * 0x9E3779B97F4A7C15) & _MASK64) ^ ((e * 0xD1B54A32D192ED03) & _MASK64)))) & _MASK32
+        for e in range(1, 2001)
+    ]
+    counts = np.histogram(np.array(starts) / 2.0**32, bins=10, range=(0, 1))[0]
+    assert counts.min() > 150

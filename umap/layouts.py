@@ -2434,11 +2434,15 @@ def _l9_table_key(
 _L9_SOURCE_CHUNK = 64
 
 # Per-edge record of the radial-table kernel: the target vertex and the
-# firing rate 1 / epochs_per_sample (in (0, 1]). The schedule is a function of
-# the epoch alone (see _l9_firing and _l9_negatives_for_firing), so the
+# firing rate r = 1 / epochs_per_sample in (0, 1], as the 31-bit fixed-point
+# r31 = ceil(r 2^31) (so r = 1 is representable; rounding up keeps edges whose
+# firings fall exactly on an epoch, such as epochs_per_sample = 2.5, on time). The schedule is a function
+# of the epoch alone (see _l9_firing and _l9_negatives_for_firing), so the
 # records are read-only: 8 bytes per edge, 16 edges per 128-byte line.
-L9_EDGE_DTYPE = np.dtype([("to", np.int32), ("rate", np.float32)], align=True)
+L9_EDGE_DTYPE = np.dtype([("to", np.int32), ("r31", np.uint32)], align=True)
 _L9_EDGE_TYPE = numba.from_dtype(L9_EDGE_DTYPE)
+_L9_RATE_ONE = np.uint64(1 << 31)
+_L9_RATE_MASK = np.uint64((1 << 31) - 1)
 
 
 @numba.njit(parallel=True, cache=True)
@@ -2448,11 +2452,14 @@ def _l9_fill_edges(csr_indices, epochs_per_sample, edges):
         eps = epochs_per_sample[k]
         # epochs_per_sample >= 1 (at most one firing per epoch); edges that
         # never fire are marked by a non-positive value.
-        edges[k].rate = np.float32(0.0) if eps <= 0.0 else np.float32(min(1.0, 1.0 / eps))
+        if eps <= 0.0:
+            edges[k].r31 = np.uint32(0)
+        else:
+            edges[k].r31 = np.uint32(np.ceil(min(1.0, 1.0 / eps) * 2147483648.0))
 
 
 def _l9_edges(csr_indices, epochs_per_sample):
-    """Read-only (to, rate) edge records for the radial-table kernel."""
+    """Read-only (to, r31) edge records for the radial-table kernel."""
     edges = np.empty(csr_indices.shape[0], dtype=L9_EDGE_DTYPE)
     _l9_fill_edges(
         np.ascontiguousarray(csr_indices), np.ascontiguousarray(epochs_per_sample), edges
@@ -2461,21 +2468,31 @@ def _l9_edges(csr_indices, epochs_per_sample):
 
 
 @numba.njit(inline="always")
-def _l9_firing(rate, n):
-    """Number of times an edge has fired by epoch ``n`` if it fires in epoch
-    ``n``, else 0.
+def _l9_fires(r31, n):
+    """Whether an edge of fixed-point rate ``r31`` fires in epoch ``n`` >= 1.
 
-    An edge of rate r = 1 / epochs_per_sample has fired floor(n r) times by
-    the end of epoch n, so it fires in epoch n exactly when that count steps
-    up. This matches the epoch_of_next_sample <= n schedule (next sample at
+    An edge of rate r has fired floor(n r) times by the end of epoch n, so it
+    fires in epoch n exactly when that count steps up, i.e. when the
+    fractional part of n r is below r: with r = r31 / 2^31, when
+    (n r31 mod 2^31) < r31. One integer multiply, no floating point. This
+    matches the epoch_of_next_sample <= n schedule (next sample at
     k * epochs_per_sample) up to rounding at exact boundaries.
     """
-    if n < 1:
+    return ((np.uint64(n) * np.uint64(r31)) & _L9_RATE_MASK) < np.uint64(r31)
+
+
+@numba.njit(inline="always")
+def _l9_fired_count(r31, n):
+    """floor(n r): the firing count of an edge that fires in epoch ``n``."""
+    return np.int64((np.uint64(n) * np.uint64(r31)) >> np.uint64(31))
+
+
+@numba.njit(inline="always")
+def _l9_firing(r31, n):
+    """Firing count if the edge fires in epoch ``n``, else 0."""
+    if n < 1 or not _l9_fires(r31, n):
         return 0
-    fired = np.int64(np.floor(np.float64(n) * rate))
-    if fired > np.int64(np.floor(np.float64(n - 1) * rate)):
-        return fired
-    return 0
+    return _l9_fired_count(r31, n)
 
 
 @numba.njit(inline="always")
@@ -2516,12 +2533,12 @@ def _stateful_schedule_at(epochs_per_sample, negative_sample_rate, n):
     """The stateful per-edge schedule arrays equivalent to the l9 kernel's
     stateless schedule at the start of epoch ``n`` (for the non-table
     fallback kernel)."""
-    rate = np.where(
+    r31 = np.where(
         epochs_per_sample > 0.0,
-        np.minimum(1.0, 1.0 / np.maximum(epochs_per_sample, 1e-300)),
+        np.ceil(np.minimum(1.0, 1.0 / np.maximum(epochs_per_sample, 1e-300)) * 2.0**31),
         0.0,
-    ).astype(np.float32).astype(np.float64)
-    fired = np.floor(max(n - 1, 0) * rate) if n >= 1 else np.zeros_like(rate)
+    ).astype(np.uint64)
+    fired = ((np.uint64(max(n - 1, 0)) * r31) >> np.uint64(31)).astype(np.float64)
     epochs_per_negative_sample = epochs_per_sample / negative_sample_rate * 1.5
     negatives_per_firing = negative_sample_rate / 1.5
     drawn = np.maximum(0.0, np.floor(fired * negatives_per_firing) - 1.0)
@@ -2565,13 +2582,126 @@ def _l9_repulsion(dist_squared, radial_table, scaling, gamma, a, b):
     return 0.0
 
 
+# Weyl step for negative-sample rows: 2^32 / golden ratio. Successive
+# multiples are as evenly spread over [0, 2^32) as any sequence can be, so a
+# source's negatives cover its window evenly without a random draw each.
+_L9_WEYL_STEP = np.uint64(0x9E3779B9)
+_L9_LOW32 = np.uint64(0xFFFFFFFF)
+
+
+@numba.njit(
+    inline="always",
+    locals={
+        "from_node": numba.types.intp,
+        "raw_index": numba.types.intp,
+        "row": numba.types.intp,
+        "node": numba.types.intp,
+        "range_start": numba.types.intp,
+        "n_fired": numba.types.intp,
+        "n_neg": numba.types.intp,
+        "total": numba.types.int64,
+        "x": numba.types.uint64,
+    },
+)
+def _l9_resolve_source(
+    from_node,
+    tail_embedding,
+    csr_indptr,
+    edges,
+    negatives_per_firing,
+    n,
+    to_node_order,
+    source_ranks,
+    negative_selection_range,
+    transform_mode,
+    exclude_graph_neighbors,
+    hash_negatives,
+    hash_key,
+    negative_positions,
+    use_window,
+    fired_edges,
+    positive_rows,
+    negative_rows,
+):
+    """Resolve a source's samples for epoch ``n`` to rows, prefetching each.
+
+    1. Compact the firing edges (``_l9_fires``): every edge index is stored
+       and the count advances only if it fires. Whether an edge fires is
+       close to random (about a third do); branching on it cost about 20 ns
+       per firing edge in mispredictions.
+    2. Each firing edge's target goes to ``positive_rows``. The source then
+       draws sum over its firings of ``_l9_negatives_for_firing`` negative
+       samples from one Weyl sequence: x advances by ``_L9_WEYL_STEP``
+       (mod 2^32) per sample from a start hashed from (``hash_key``, source,
+       epoch), and the sample is the (x / 2^32) quantile of its window. When
+       ``hash_negatives`` the window is the whole reference embedding;
+       otherwise it is the source's hard-negative window in projection order,
+       read from ``negative_positions`` directly when ``use_window`` (a
+       projection-ordered copy) or through ``to_node_order``. Excluded graph
+       neighbours are dropped.
+
+    Rows depend only on the schedule and the projection order, never on
+    positions, so the caller resolves the next source while computing this
+    one's forces (``_l9_source_forces``), giving the prefetches lead time.
+    Returns (number of positive rows, number of negative rows).
+    """
+    n_vertices = tail_embedding.shape[0]
+    edge_start = csr_indptr[from_node]
+    edge_end = csr_indptr[from_node + 1]
+    n_fired = 0
+    if n >= 1:
+        for raw_index in range(edge_start, edge_end):
+            fired_edges[n_fired] = raw_index
+            n_fired += _l9_fires(edges[raw_index].r31, n)
+
+    total = 0
+    for j in range(n_fired):
+        raw_index = fired_edges[j]
+        row = edges[raw_index].to
+        positive_rows[j] = row
+        _prefetch_row(tail_embedding, row)
+        total += _l9_negatives_for_firing(
+            _l9_fired_count(edges[raw_index].r31, n), negatives_per_firing
+        )
+
+    if hash_negatives:
+        range_start = 0
+        span = np.uint64(n_vertices)
+    else:
+        range_start = get_range_limits(
+            source_ranks[from_node], negative_selection_range, n_vertices
+        )
+        span = np.uint64(negative_selection_range)
+    x = _splitmix64(
+        hash_key
+        ^ (np.uint64(from_node) * np.uint64(0x9E3779B97F4A7C15))
+        ^ (np.uint64(n) * np.uint64(0xD1B54A32D192ED03))
+    )
+    n_neg = 0
+    for p in range(total):
+        x = (x + _L9_WEYL_STEP) & _L9_LOW32
+        row = range_start + np.intp((x * span) >> np.uint64(32))
+        if not hash_negatives and not use_window:
+            row = to_node_order[row]
+        negative_rows[n_neg] = row
+        _prefetch_row(negative_positions, row)
+        keep = True
+        if exclude_graph_neighbors:
+            node = row
+            if use_window and not hash_negatives:
+                node = to_node_order[row]
+            if not transform_mode and node == from_node:
+                keep = False
+            elif _l9_row_contains(edges, edge_start, edge_end, node):
+                keep = False
+        n_neg += keep
+    return n_fired, n_neg
+
+
 @numba.njit(
     fastmath=FASTMATH_FLAGS,
     inline="always",
     locals={
-        "from_node": numba.types.intp,
-        "to_node": numba.types.intp,
-        "raw_index": numba.types.intp,
         "row": numba.types.intp,
         "c0": numba.types.float32,
         "c1": numba.types.float32,
@@ -2579,159 +2709,36 @@ def _l9_repulsion(dist_squared, radial_table, scaling, gamma, a, b):
         "d1": numba.types.float32,
         "u0": numba.types.float32,
         "u1": numba.types.float32,
-        "dist_squared": numba.types.float32,
         "grad_coeff": numba.types.float32,
-        "range_start": numba.types.intp,
-        "selection": numba.types.intp,
-        "selection_step": numba.types.intp,
-        "stream": numba.types.uint64,
-        "fired": numba.types.int64,
-        "n_neg_samples": numba.types.int64,
-        "n_fired": numba.types.intp,
-        "n_neg": numba.types.intp,
     },
 )
-def _l9_source_gradient(
+def _l9_source_forces(
     from_node,
     head_embedding,
     tail_embedding,
-    csr_indptr,
-    edges,
     a,
     b,
     gamma,
-    negatives_per_firing,
-    n,
     updates,
-    to_node_order,
-    source_ranks,
-    negative_selection_range,
     negative_sample_scaling,
-    transform_mode,
-    exclude_graph_neighbors,
     radial_table,
     attraction_table,
-    hash_negatives,
-    hash_key,
     negative_positions,
-    use_window,
-    fired_edges,
-    fired_counts,
+    n_pos,
+    n_neg,
     positive_rows,
     negative_rows,
 ):
-    """Accumulate one source's attractive and repulsive gradients for an epoch.
-
-    Three passes, so the expensive decisions are branch-free:
-
-    1. Compact the source's firing edges (``_l9_firing``): every edge is
-       stored and the count advances only if it fires. Whether an edge fires
-       is close to random (about a third do), and branching on it cost about
-       20 ns per firing edge in mispredictions.
-    2. Resolve each firing edge's target and ``slots`` negative-sample rows
-       (``slots`` = floor(negatives_per_firing) + 1, the most a firing draws),
-       advancing the row count only for the samples the firing actually
-       draws, and for no excluded graph neighbours. Each row is prefetched as
-       it is found; rows depend only on the schedule and the projection
-       order, never on positions.
-    3. Compute the forces, by which time those rows are in flight or in
-       cache.
-
-    On an M2 Max this structure took 26-33% off the kernel at 70k-2M and 10%
-    at 7M against the previous one (a branch per edge, and a separate
-    prefetching pass only from 1M points); prefetching never cost time at
-    any size once the firing branch was gone.
-
-    Negatives come from a counter-based hash stream when ``hash_negatives``
-    (the window covers every reference point), else from the hard-negative
-    window; with ``use_window`` that window is read from
-    ``negative_positions``, a copy of the reference embedding in
-    ``to_node_order`` (projection) order, else ``negative_positions`` is
-    ``tail_embedding`` and rows go through ``to_node_order``. The scratch
-    arrays must hold the source's degree (``negative_rows`` times
-    ``slots``).
-
-    (Keep this signature at 30 arguments or fewer: CPython passes longer
-    calls as *args, which numba cannot inline.)
-    """
-    n_vertices = tail_embedding.shape[0]
+    """Add a resolved source's attractive and repulsive gradients to its
+    update row (attraction first, then repulsion)."""
     dim = head_embedding.shape[1]
-    slots = np.int64(np.floor(negatives_per_firing)) + 1
-    edge_start = csr_indptr[from_node]
-    edge_end = csr_indptr[from_node + 1]
-
-    n_fired = 0
-    if n >= 1:
-        epoch = np.float64(n)
-        previous = epoch - 1.0
-        for raw_index in range(edge_start, edge_end):
-            rate = np.float64(edges[raw_index].rate)
-            fired = np.int64(np.floor(epoch * rate))
-            fired_edges[n_fired] = raw_index
-            fired_counts[n_fired] = fired
-            n_fired += fired > np.int64(np.floor(previous * rate))
-
-    range_start = get_range_limits(
-        source_ranks[from_node], negative_selection_range, n_vertices
-    )
-    n_neg = 0
-    for j in range(n_fired):
-        raw_index = fired_edges[j]
-        to_node = edges[raw_index].to
-        positive_rows[j] = to_node
-        _prefetch_row(tail_embedding, to_node)
-        n_neg_samples = _l9_negatives_for_firing(fired_counts[j], negatives_per_firing)
-        stream = np.uint64(0)
-        selection = 0
-        selection_step = 0
-        if hash_negatives:
-            stream = _splitmix64(
-                hash_key ^ (np.uint64(raw_index) * np.uint64(0xD1B54A32D192ED03))
-            )
-        else:
-            # Sample p uses (raw_index * (n + p + 1)) % range; advance it
-            # incrementally instead of dividing for every sample.
-            selection = (raw_index * n) % negative_selection_range
-            selection_step = raw_index % negative_selection_range
-        for p in range(slots):
-            if hash_negatives:
-                # One LCG step per sample from a SplitMix64-mixed per-edge
-                # seed; the high 32 bits pick the node.
-                stream = stream * np.uint64(6364136223846793005) + np.uint64(
-                    1442695040888963407
-                )
-                row = np.intp(_bounded_random(stream, n_vertices))
-            else:
-                selection += selection_step
-                selection = (
-                    selection - negative_selection_range
-                    if selection >= negative_selection_range
-                    else selection
-                )
-                # range_start + selection < n_vertices by construction.
-                row = range_start + selection
-                if not use_window:
-                    row = to_node_order[row]
-            keep = p < n_neg_samples
-            if exclude_graph_neighbors and keep:
-                to_node = row
-                if use_window and not hash_negatives:
-                    to_node = to_node_order[row]
-                if not transform_mode and to_node == from_node:
-                    keep = False
-                elif _l9_row_contains(edges, edge_start, edge_end, to_node):
-                    keep = False
-            negative_rows[n_neg] = row
-            _prefetch_row(negative_positions, row)
-            n_neg += keep
-
     attraction = -2.0 * a * b
     if dim == 2:
         c0 = head_embedding[from_node, 0]
         c1 = head_embedding[from_node, 1]
         u0 = updates[from_node, 0]
         u1 = updates[from_node, 1]
-        for j in range(n_fired):
+        for j in range(n_pos):
             row = positive_rows[j]
             d0 = c0 - tail_embedding[row, 0]
             d1 = c1 - tail_embedding[row, 1]
@@ -2752,9 +2759,8 @@ def _l9_source_gradient(
         updates[from_node, 0] = u0
         updates[from_node, 1] = u1
         return
-
     current = head_embedding[from_node]
-    for j in range(n_fired):
+    for j in range(n_pos):
         other = tail_embedding[positive_rows[j]]
         grad_coeff = _l9_attraction(
             rdist(current, other), a, b, attraction, attraction_table
@@ -2879,51 +2885,70 @@ def _l9_single_epoch_adam(
     # A firing draws at most floor(negatives_per_firing) + 1 negatives.
     slots = np.int64(np.floor(negatives_per_firing)) + 1
     for worker in numba.prange(max(1, n_workers)):
-        fired_edges = np.empty(64, dtype=np.intp)
-        fired_counts = np.empty(64, dtype=np.int64)
-        positive_rows = np.empty(64, dtype=np.intp)
-        negative_rows = np.empty(64 * slots, dtype=np.intp)
+        # Two sets of scratch: source i + 1 is resolved (and its rows
+        # prefetched) before source i's forces are computed, so every row has
+        # a source's worth of work to arrive. Pipelining measured -16% kernel
+        # time at 2M-7M points and neutral below.
+        capacity = 64
+        fired_edges = np.empty((2, capacity), dtype=np.intp)
+        positive_rows = np.empty((2, capacity), dtype=np.intp)
+        negative_rows = np.empty((2, capacity * slots), dtype=np.intp)
+        counts = np.zeros((2, 2), dtype=np.intp)
         while True:
             chunk_start = _atomic_fetch_add(next_chunk, _L9_SOURCE_CHUNK)
             if chunk_start >= n_from_vertices:
                 break
             chunk_end = min(chunk_start + _L9_SOURCE_CHUNK, n_from_vertices)
+            largest = 0
             for from_node in range(chunk_start, chunk_end):
-                degree = csr_indptr[from_node + 1] - csr_indptr[from_node]
-                if degree > fired_edges.shape[0]:
-                    fired_edges = np.empty(2 * degree, dtype=np.intp)
-                    fired_counts = np.empty(2 * degree, dtype=np.int64)
-                    positive_rows = np.empty(2 * degree, dtype=np.intp)
-                    negative_rows = np.empty(2 * degree * slots, dtype=np.intp)
-                _l9_source_gradient(
-                    from_node,
-                    head_embedding,
-                    tail_embedding,
-                    csr_indptr,
-                    edges,
-                    a,
-                    b,
-                    gamma,
-                    negatives_per_firing,
-                    n,
-                    updates,
-                    to_node_order,
-                    source_ranks,
-                    negative_selection_range,
-                    negative_sample_scaling,
-                    transform_mode,
-                    exclude_graph_neighbors,
-                    radial_table,
-                    attraction_table,
-                    hash_negatives,
-                    hash_key,
-                    negative_positions,
-                    use_window,
-                    fired_edges,
-                    fired_counts,
-                    positive_rows,
-                    negative_rows,
-                )
+                largest = max(largest, csr_indptr[from_node + 1] - csr_indptr[from_node])
+            if largest > capacity:
+                capacity = 2 * largest
+                fired_edges = np.empty((2, capacity), dtype=np.intp)
+                positive_rows = np.empty((2, capacity), dtype=np.intp)
+                negative_rows = np.empty((2, capacity * slots), dtype=np.intp)
+            for from_node in range(chunk_start, chunk_end + 1):
+                if from_node < chunk_end:
+                    ahead = (from_node - chunk_start) & 1
+                    counts[ahead, 0], counts[ahead, 1] = _l9_resolve_source(
+                        from_node,
+                        tail_embedding,
+                        csr_indptr,
+                        edges,
+                        negatives_per_firing,
+                        n,
+                        to_node_order,
+                        source_ranks,
+                        negative_selection_range,
+                        transform_mode,
+                        exclude_graph_neighbors,
+                        hash_negatives,
+                        hash_key,
+                        negative_positions,
+                        use_window,
+                        fired_edges[ahead],
+                        positive_rows[ahead],
+                        negative_rows[ahead],
+                    )
+                if from_node > chunk_start:
+                    current = (from_node - 1 - chunk_start) & 1
+                    _l9_source_forces(
+                        from_node - 1,
+                        head_embedding,
+                        tail_embedding,
+                        a,
+                        b,
+                        gamma,
+                        updates,
+                        negative_sample_scaling,
+                        radial_table,
+                        attraction_table,
+                        negative_positions,
+                        counts[current, 0],
+                        counts[current, 1],
+                        positive_rows[current],
+                        negative_rows[current],
+                    )
 
     for from_node in numba.prange(n_from_vertices):
         for d in range(dim):
