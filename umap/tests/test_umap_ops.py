@@ -637,7 +637,9 @@ def test_umap_update_large(
 
     error = np.sum(np.abs((new_model.graph_ - comparison_graph).data))
 
-    assert error < 3.0  # Higher error tolerance based on approx nearest neighbors
+    # Higher error tolerance based on approx nearest neighbors; the approximate
+    # graphs vary with CPU and thread count (~1.6-3.1 observed, incl. ARM CI).
+    assert error < 3.5
 
 
 def test_init_update_averages_original_neighbors():
