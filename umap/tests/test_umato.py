@@ -736,6 +736,19 @@ def test_umap_umato_optimizers(optimizer):
     np.testing.assert_array_equal(embedding, again)
 
 
+def test_umap_umato_local_phase_uses_the_resolved_optimizer():
+    X, _, _ = _arranged_clusters()
+
+    def embed(**kwargs):
+        return _umato(compatibility_layout=False, **kwargs).fit_transform(X)
+
+    # As for UMAP, compatibility_layout=False selects Adam unless another
+    # optimizer is given.
+    modern = embed()
+    np.testing.assert_array_equal(modern, embed(optimizer="adam"))
+    assert not np.array_equal(modern, embed(optimizer="compatibility"))
+
+
 # --- following the reference implementation on dense data ---------------------
 
 

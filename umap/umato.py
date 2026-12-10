@@ -1223,7 +1223,7 @@ def umato_fit_embed_data(model, X, n_epochs, init, random_state):
         learning_rate=model.learning_rate,
         repulsion_strength=model.repulsion_strength,
         negative_sample_rate=model.negative_sample_rate,
-        optimizer=model.optimizer,
+        optimizer=model._optimizer,
         parallel=model.random_state is None,
         verbose=model.verbose,
         tqdm_kwds=model.tqdm_kwds,

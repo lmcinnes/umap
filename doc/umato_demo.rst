@@ -366,11 +366,13 @@ and UMATO adds two parameters of its own:
 - ``learning_rate`` and ``repulsion_strength``: these scale the learning
   rate and the repulsion of the local phase. The default of 1.0 for both
   matches the original UMATO implementation.
-- ``optimizer``: by default the local phase uses the update of the
-  original UMATO implementation. Passing ``optimizer="adam"`` or
-  ``optimizer="momentum"`` uses that UMAP optimizer instead (see
-  :doc:`optimizers`), still with the hubs moving more slowly than the
-  other points.
+- ``optimizer``: the optimizer of the local phase, chosen as it is for
+  UMAP. With the compatibility layout, which is currently the default,
+  the local phase uses the update of the original UMATO implementation.
+  Passing ``optimizer="adam"`` or ``optimizer="momentum"`` uses that
+  UMAP optimizer instead (see :doc:`optimizers`), still with the hubs
+  moving more slowly than the other points; ``compatibility_layout=False``
+  on its own selects Adam.
 
 
 

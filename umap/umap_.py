@@ -110,12 +110,14 @@ COMPATIBILITY_LAYOUT_DEFAULT_WARNING = (
 )
 UMATO_COMPATIBILITY_LAYOUT_DEFAULT_WARNING = (
     "compatibility_layout was not set, so UMATO is using the legacy (0.5.x) "
-    "nearest-neighbor search and graph construction. In a future release the "
-    "default will change to compatibility_layout=False, which can change the "
-    "nearest neighbors and the graph of large datasets, and so the embedding; "
-    "the UMATO layout itself is unaffected. Set compatibility_layout=True to "
-    "keep the current behavior and silence this warning, or "
-    "compatibility_layout=False to adopt the new behavior now."
+    "nearest-neighbor search and graph construction, and the local update of "
+    "the original UMATO implementation. In a future release the default will "
+    "change to compatibility_layout=False, which can change the nearest "
+    "neighbors and the graph of large datasets, and uses the Adam optimizer "
+    "in the UMATO local phase, so it produces different embeddings. Set "
+    "compatibility_layout=True to keep the current behavior and silence this "
+    "warning, or compatibility_layout=False (or optimizer='adam') to adopt "
+    "the new behavior now."
 )
 
 # Metrics whose RINND distances were verified against PyNNDescent. Excludes "dot"
@@ -2819,9 +2821,10 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         of the local phase (default 50), ``init`` sets the initial hub layout
         ('auto' means 'pca'; 'pca', 'random', 'spectral' or an array), and
         ``learning_rate`` and ``repulsion_strength`` scale the reference
-        values of the local phase (0.01 and 0.1). ``optimizer`` None or
-        'compatibility' uses the local update of the reference
-        implementation, while 'adam' or 'momentum' uses that UMAP optimizer
+        values of the local phase (0.01 and 0.1). The local phase uses the
+        optimizer that ``optimizer`` and ``compatibility_layout`` select, as
+        for UMAP: 'compatibility' is the local update of the reference
+        implementation, while 'adam' or 'momentum' is that UMAP optimizer
         with damped hub steps. UMATO cannot be combined with densMAP,
         supervised dimension reduction or ``transform``.
 

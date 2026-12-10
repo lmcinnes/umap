@@ -422,11 +422,12 @@ Using the new optimizers with UMATO
 UMATO lays out the data in two phases: a global phase that arranges a
 small set of representative points, called hubs, and a short local phase
 that refines the neighborhoods around them. The ``optimizer`` parameter
-applies only to the local phase. By default ``UMAP(umato=True)`` uses
-the update of the original UMATO implementation, while
-``optimizer="adam"`` or ``optimizer="momentum"`` uses the corresponding
-UMAP optimizer, with the steps of the hubs scaled down so that the
-arrangement found in the global phase is kept:
+applies only to the local phase, and is chosen in the same way as for
+UMAP. With the compatibility layout, which is currently the default,
+``UMAP(umato=True)`` uses the update of the original UMATO
+implementation. ``optimizer="adam"`` or ``optimizer="momentum"`` uses
+the corresponding UMAP optimizer, with the steps of the hubs scaled down
+so that the arrangement found in the global phase is kept:
 
 .. code:: ipython3
 
@@ -437,7 +438,10 @@ arrangement found in the global phase is kept:
     )
 
 As for UMAP, selecting Adam or momentum without setting
-``compatibility_layout`` opts in to the new nearest-neighbor pipeline.
+``compatibility_layout`` opts in to the new nearest-neighbor pipeline,
+and ``compatibility_layout=False`` on its own selects Adam. To combine
+the new pipeline with the update of the original UMATO implementation,
+set ``compatibility_layout=False`` and ``optimizer="compatibility"``.
 Note that when ``random_state`` is fixed, the local phase of UMATO runs
 on a single thread with any of the optimizers. See :doc:`umato_demo` for
 more on UMATO and its parameters.
