@@ -16,16 +16,26 @@ Changes since 0.6.0
   (``compatibility_layout=False``); the compatibility layout and DensMAP are
   unchanged.
 * The new pipeline's Adam layout is substantially faster, most of all on
-  large datasets: about 1.6x at 70,000 points, 2x at 700,000 and 4-6x at
-  2-7 million on an Apple M2 Max, and it uses less memory. Vertices are
-  renumbered from the graph for memory locality, the sampling schedule is
-  computed rather than stored, and memory reads are prefetched. Negative
-  samples are now spread evenly over each point's window (they used to
-  cluster in a small part of it), so layouts differ slightly from earlier
-  versions: with the window default above, neighbor preservation and
-  label accuracy are at least as high; tearing is similar on most datasets,
-  up to about 10% higher on some mid-sized ones, and lower on millions of
-  points.
+  large datasets, and uses less memory. On an Apple M2 Max the layout is
+  about 1.6x faster at 70,000 points, 2x at 700,000 and 4-6x at 2-7 million;
+  on a 2-socket, 32-core Intel Xeon it is about 1.9x faster at 2 million
+  points and 2.7x at 7 million, where the memory it adds drops by about
+  2 GB. Vertices are renumbered from the graph for memory locality, the
+  sampling schedule is computed rather than stored, memory reads are
+  prefetched, and the per-epoch projection that orders hard negatives is
+  computed and sorted in parallel without calling BLAS.
+* Recursive initialization is faster: its coarse layouts run their whole
+  epoch loop in compiled code, the anchor PCA avoids threaded BLAS calls
+  when an OpenBLAS, MKL or BLIS pool would keep spinning, and coarse levels
+  no longer cap the thread count. Together with the layout changes, full
+  fits from precomputed nearest neighbors are 1.5-2.2x faster on the Intel
+  machine (70,000 to 7 million points).
+* Negative samples are now spread evenly over each point's window (they
+  used to cluster in a small part of it), so layouts of the new pipeline
+  differ slightly from earlier versions: with the window default above,
+  neighbor preservation and label accuracy are at least as high; tearing
+  is similar on most datasets, up to about 10% higher on some mid-sized
+  ones, and lower on millions of points.
 
 What's new in 0.6
 -----------------
