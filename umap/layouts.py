@@ -93,6 +93,27 @@ def _atomic_fetch_add(typingctx, counter, value):
 
 
 @intrinsic
+def _atomic_fetch_add_at(typingctx, counters, index, value):
+    """Atomically add ``value`` to ``counters[index]`` and return its old value."""
+    if not (
+        isinstance(counters, types.Array)
+        and counters.ndim == 1
+        and counters.dtype == types.int64
+        and isinstance(index, types.Integer)
+    ):
+        return None
+    signature = types.int64(counters, index, types.int64)
+
+    def codegen(context, builder, sig, args):
+        array = context.make_array(sig.args[0])(context, builder, args[0])
+        position = context.cast(builder, args[1], sig.args[1], types.intp)
+        pointer = cgutils.get_item_pointer(context, builder, sig.args[0], array, [position])
+        return builder.atomic_rmw("add", pointer, args[2], "monotonic")
+
+    return signature, codegen
+
+
+@intrinsic
 def _prefetch_row(typingctx, data, row):
     """Hint the CPU to fetch the cache line holding ``data[row, 0]``.
 
@@ -2487,14 +2508,30 @@ def hierarchy_vertex_order(memberships):
         # A part's parent is the coarser part of any of its vertices.
         parent_of_part = np.zeros(n_parts, dtype=np.int64)
         parent_of_part[member] = parent_member
-        key = rank[parent_of_part] * n_parts + np.arange(n_parts, dtype=np.int64)
-        order = np.argsort(key, kind="stable")
+        order = _stable_counting_order(rank[parent_of_part], rank.shape[0])
         rank = np.empty(n_parts, dtype=np.int64)
         rank[order] = np.arange(n_parts, dtype=np.int64)
     finest = np.asarray(memberships[0], dtype=np.int64)
-    n = finest.shape[0]
-    key = rank[finest] * n + np.arange(n, dtype=np.int64)
-    return np.argsort(key, kind="stable")
+    return _stable_counting_order(rank[finest], rank.shape[0])
+
+
+@numba.njit(cache=True)
+def _stable_counting_order(keys, n_keys):
+    """Indices that sort ``keys`` (values in [0, n_keys)), ties by index.
+
+    The same permutation as ``np.argsort(keys, kind="stable")``, in O(n + n_keys).
+    """
+    starts = np.zeros(n_keys + 1, dtype=np.int64)
+    for i in range(keys.shape[0]):
+        starts[keys[i] + 1] += 1
+    for k in range(n_keys):
+        starts[k + 1] += starts[k]
+    order = np.empty(keys.shape[0], dtype=np.int64)
+    for i in range(keys.shape[0]):
+        k = keys[i]
+        order[starts[k]] = i
+        starts[k] += 1
+    return order
 
 
 def rcm_vertex_order(csr_indptr, csr_indices):

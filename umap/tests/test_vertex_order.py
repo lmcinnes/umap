@@ -153,3 +153,35 @@ def test_permute_to_rates_matches_permute_then_convert():
     # And back: epochs_per_sample recovered from rates fires on the same epochs.
     recovered = layouts._edge_firing_rates(layouts._epochs_per_sample_from_rates(rates))
     assert np.max(np.abs(recovered.astype(np.int64) - rates.astype(np.int64))) <= 1
+
+
+def _argsort_hierarchy_order(memberships):
+    # The argsort formulation the counting sort replaced.
+    rank = np.arange(int(np.max(memberships[-1])) + 1, dtype=np.int64)
+    for level in range(len(memberships) - 2, -1, -1):
+        member = np.asarray(memberships[level], dtype=np.int64)
+        n_parts = int(member.max()) + 1
+        parent_of_part = np.zeros(n_parts, dtype=np.int64)
+        parent_of_part[member] = np.asarray(memberships[level + 1], dtype=np.int64)
+        key = rank[parent_of_part] * n_parts + np.arange(n_parts)
+        order = np.argsort(key, kind="stable")
+        rank = np.empty(n_parts, dtype=np.int64)
+        rank[order] = np.arange(n_parts)
+    finest = np.asarray(memberships[0], dtype=np.int64)
+    n = finest.shape[0]
+    return np.argsort(rank[finest] * n + np.arange(n), kind="stable")
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_hierarchy_vertex_order_matches_argsort(seed):
+    rng = np.random.default_rng(seed)
+    n = 5000
+    _, parts = np.unique(rng.integers(0, n // 4, n), return_inverse=True)
+    memberships = [parts]
+    for _ in range(int(rng.integers(0, 4))):
+        n_parts = parts.max() + 1
+        _, parent = np.unique(rng.integers(0, max(1, n_parts // 4), n_parts), return_inverse=True)
+        parts = parent[parts]
+        memberships.append(parts)
+    assert_order = layouts.hierarchy_vertex_order(memberships)
+    np.testing.assert_array_equal(assert_order, _argsort_hierarchy_order(memberships))
