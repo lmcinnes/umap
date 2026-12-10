@@ -2699,7 +2699,7 @@ def _negatives_for_firing(fired, negatives_per_firing):
     )
     if fired == 1:
         count -= 1
-    return count
+    return max(count, 0)
 
 
 @numba.njit(inline="always")
