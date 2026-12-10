@@ -347,6 +347,8 @@ def _centered_product(data, rows, mean, right):
         acc = np.zeros(width, dtype=np.float64)
         for j in range(n_features):
             value = np.float64(data[row, j])
+            if not np.isfinite(value):
+                value = mean[j]
             for t in range(width):
                 acc[t] += value * right[j, t]
         for t in range(width):
