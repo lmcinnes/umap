@@ -2430,6 +2430,34 @@ def _permute_csr_rows_to_rates(indptr, indices, epochs_per_sample, perm, inverse
     return new_indices, new_rates
 
 
+@numba.njit(parallel=True, cache=True)
+def _scatter_rows(source, perm, out):
+    """``out[perm[i]] = source[i]``: undo ``source = out[perm]``.
+
+    Scattering (sequential reads, random writes) is about twice as fast as
+    the equivalent gather through the inverse permutation.
+    """
+    dim = source.shape[1]
+    for i in numba.prange(source.shape[0]):
+        target = perm[i]
+        for d in range(dim):
+            out[target, d] = source[i, d]
+
+
+@numba.njit(parallel=True, cache=True)
+def _unpermute_rows_inplace(array, perm, scratch):
+    """In place ``array[perm] = array.copy()``, staging through ``scratch``
+    (same shape as ``array``) so one buffer serves any number of arrays."""
+    dim = array.shape[1]
+    for i in numba.prange(array.shape[0]):
+        for d in range(dim):
+            scratch[i, d] = array[i, d]
+    for i in numba.prange(array.shape[0]):
+        target = perm[i]
+        for d in range(dim):
+            array[target, d] = scratch[i, d]
+
+
 def _permute_layout_graph_to_rates(perm, csr_indptr, csr_indices, epochs_per_sample):
     """Renumbered graph as the radial-table kernel reads it: (indptr, indices,
     fixed-point firing rates) and the inverse permutation."""
@@ -3332,9 +3360,14 @@ def optimize_layout_euclidean(
             _enable_radial_tables=_enable_radial_tables,
             _firing_rates=new_rates,
         )
-        head_embedding[...] = permuted[inverse]
+        _scatter_rows(permuted, perm, head_embedding)
         if isinstance(result, list):
-            return [snapshot[inverse] for snapshot in result]
+            # Snapshots are private copies: restore their order in place,
+            # reusing one scratch buffer.
+            scratch = np.empty_like(permuted)
+            for snapshot in result:
+                _unpermute_rows_inplace(snapshot, perm, scratch)
+            return result
         return head_embedding
 
     dim = head_embedding.shape[1]

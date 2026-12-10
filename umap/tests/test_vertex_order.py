@@ -104,6 +104,19 @@ def test_vertex_order_maps_snapshots_back():
         assert np.max(moved) < 5.0
 
 
+def test_unpermute_rows_matches_fancy_indexing():
+    rng = np.random.RandomState(7)
+    perm = rng.permutation(5000)
+    inverse = np.argsort(perm)
+    original = rng.normal(size=(5000, 2)).astype(np.float32)
+    out = np.empty_like(original)
+    layouts._scatter_rows(original, perm, out)
+    np.testing.assert_array_equal(out, original[inverse])
+    in_place = original.copy()
+    layouts._unpermute_rows_inplace(in_place, perm, np.empty_like(original))
+    np.testing.assert_array_equal(in_place, original[inverse])
+
+
 def test_rcm_vertex_order_is_a_permutation():
     graph = _random_graph(800, 5)
     order = layouts.rcm_vertex_order(graph.indptr, graph.indices)
