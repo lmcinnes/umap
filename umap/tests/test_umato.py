@@ -299,7 +299,14 @@ def test_local_graph_drops_outliers():
     assert local.shape == (3, 3)
 
 
-def _run_local(X, seed=0, hub_step_scale=umato.HUB_STEP_SCALE, n_epochs=50):
+def _run_local(
+    X,
+    seed=0,
+    hub_step_scale=umato.HUB_STEP_SCALE,
+    n_epochs=50,
+    rng_state=None,
+    parallel=False,
+):
     from umap.umap_ import find_ab_params
 
     knn, hubs, hub_info, graph, members, local = _local_setup(X)
@@ -308,7 +315,8 @@ def _run_local(X, seed=0, hub_step_scale=umato.HUB_STEP_SCALE, n_epochs=50):
         np.random.RandomState(1).uniform(0, 10, (len(members), 2)).astype(np.float32)
     )
     embedding = start.copy()
-    rng_state = np.random.RandomState(seed).randint(-(2**31) + 1, 2**31 - 1, 3)
+    if rng_state is None:
+        rng_state = np.random.RandomState(seed).randint(-(2**31) + 1, 2**31 - 1, 3)
     from umap.utils import make_epochs_per_sample
 
     umato.optimize_local_layout(
@@ -320,9 +328,10 @@ def _run_local(X, seed=0, hub_step_scale=umato.HUB_STEP_SCALE, n_epochs=50):
         make_epochs_per_sample(local.data, n_epochs),
         a,
         b,
-        rng_state.astype(np.int64),
+        rng_state,
         learning_rate=0.5,
         hub_step_scale=hub_step_scale,
+        parallel=parallel,
     )
     return start, embedding, hub_info[members] == umato.HUB
 
@@ -349,6 +358,23 @@ def test_optimize_local_layout_is_reproducible(blobs):
     _, first, _ = _run_local(X, seed=3)
     _, second, _ = _run_local(X, seed=3)
     np.testing.assert_array_equal(first, second)
+
+
+def test_optimize_local_layout_gives_each_point_its_own_random_state(blobs):
+    X, _ = blobs
+    # The points draw from states seeded from rng_state, which is left as it
+    # was given rather than advanced by every negative sample.
+    rng_state = np.array([1, 2, 3], np.int64)
+    _run_local(X, rng_state=rng_state)
+    np.testing.assert_array_equal(rng_state, [1, 2, 3])
+
+
+def test_optimize_local_layout_runs_in_parallel(blobs):
+    X, _ = blobs
+    start, embedding, is_hub = _run_local(X, hub_step_scale=0.0, parallel=True)
+    assert np.all(np.isfinite(embedding))
+    np.testing.assert_array_equal(embedding[is_hub], start[is_hub])
+    assert not np.allclose(embedding[~is_hub], start[~is_hub])
 
 
 # --- the whole embedding ----------------------------------------------------

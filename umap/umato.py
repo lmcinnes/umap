@@ -671,7 +671,7 @@ def _local_layout_single_epoch(
     epochs_per_sample,
     a,
     b,
-    rng_state,
+    rng_state_per_sample,
     gamma,
     hub_step_scale,
     dim,
@@ -707,7 +707,7 @@ def _local_layout_single_epoch(
                 (n - epoch_of_next_negative_sample[i]) / epochs_per_negative_sample[i]
             )
             for p in range(n_neg_samples):
-                k = tau_rand_int(rng_state) % n_vertices
+                k = tau_rand_int(rng_state_per_sample[j]) % n_vertices
                 other = embedding[k]
                 dist_squared = rdist(current, other)
 
@@ -766,6 +766,10 @@ def optimize_local_layout(
     ``hub_step_scale`` of the step, repulsion is weighted by ``gamma``, and
     negative samples are drawn only from the points being optimized. The
     learning rate decays linearly. ``embedding`` is updated in place.
+
+    As in UMAP's own layout, every point draws its negative samples from a
+    random state of its own, seeded from ``rng_state`` and its initial
+    position, so the threads of a parallel epoch do not share one state.
     """
     if negative_sample_rate <= 0:
         raise ValueError("negative_sample_rate must be greater than 0 for UMATO")
@@ -775,6 +779,9 @@ def optimize_local_layout(
     epoch_of_next_negative_sample = epochs_per_negative_sample.copy()
     epoch_of_next_sample = epochs_per_sample.copy()
     is_hub = np.ascontiguousarray(is_hub, dtype=np.bool_)
+    rng_state_per_sample = np.full(
+        (n_vertices, len(rng_state)), rng_state, dtype=np.int64
+    ) + embedding[:, 0].astype(np.float64).view(np.int64).reshape(-1, 1)
 
     if parallel:
         epoch_fn = _local_layout_single_epoch_parallel
@@ -794,7 +801,7 @@ def optimize_local_layout(
             epochs_per_sample,
             a,
             b,
-            rng_state,
+            rng_state_per_sample,
             gamma,
             hub_step_scale,
             dim,
