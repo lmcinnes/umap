@@ -825,6 +825,17 @@ def test_component_layout_average_linkage_sparse_input_with_implicit_zeros(nn_da
     np.testing.assert_allclose(layouts[0], layouts[1])
 
 
+@pytest.fixture
+def shared_smooth_knn_solver(monkeypatch):
+    # Isolate the set-operation kernels from the per-mode sigma solvers.
+    monkeypatch.setattr(
+        umap_module,
+        "_smooth_knn_dist_newton",
+        umap_module._smooth_knn_dist_bisection,
+    )
+
+
+@pytest.mark.usefixtures("shared_smooth_knn_solver")
 @pytest.mark.parametrize("set_op_mix_ratio", [1.0, 0.7, 0.5, 0.0])
 def test_modern_fuzzy_set_operations_match_legacy(set_op_mix_ratio):
     data = np.random.RandomState(0).rand(200, 5).astype(np.float32)
@@ -847,6 +858,7 @@ def test_modern_fuzzy_set_operations_match_legacy(set_op_mix_ratio):
     assert abs(graphs[0] - graphs[1]).max() <= tolerance
 
 
+@pytest.mark.usefixtures("shared_smooth_knn_solver")
 def test_modern_fuzzy_set_operations_skip_missing_neighbors():
     knn_indices = np.array([[0, 1, -1], [1, 0, 2], [2, 1, -1]], dtype=np.int32)
     knn_dists = np.array(

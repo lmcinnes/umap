@@ -339,46 +339,95 @@ def raise_disconnected_warning(
     fastmath=FASTMATH_FLAGS,
     cache=True,
 )
-def smooth_knn_dist(distances, k, n_iter=64, local_connectivity=1.0, bandwidth=1.0):
-    """Compute a continuous version of the distance to the kth nearest
-    neighbor. That is, this is similar to knn-distance but allows continuous
-    k values rather than requiring an integral k. In essence we are simply
-    computing the distance such that the cardinality of fuzzy set we generate
-    is k.
+def _smooth_knn_dist_bisection(distances, k, n_iter, local_connectivity, bandwidth):
+    target = np.log2(k) * bandwidth
+    rho = np.zeros(distances.shape[0], dtype=np.float32)
+    result = np.zeros(distances.shape[0], dtype=np.float32)
 
-    Parameters
-    ----------
-    distances: array of shape (n_samples, n_neighbors)
-        Distances to nearest neighbors for each sample. Each row should be a
-        sorted list of distances to a given samples nearest neighbors.
+    # Neighbours pruned by disconnection_distance (or inf entries of a
+    # precomputed distance matrix) arrive here as inf. They must be excluded
+    # from rho and from the MIN_K_DIST_SCALE floor: the mean of a row that
+    # contains inf is inf, which made sigma inf for every point with a pruned
+    # neighbour and gave all of its remaining edges membership strength 1.0.
+    flat_distances = distances.ravel()
+    finite_distances = flat_distances[np.isfinite(flat_distances)]
+    if finite_distances.shape[0] > 0:
+        mean_distances = np.mean(finite_distances)
+    else:
+        mean_distances = 0.0
 
-    k: float
-        The number of nearest neighbors to approximate for.
+    for i in numba.prange(distances.shape[0]):
+        lo = 0.0
+        hi = NPY_FLOATMAX
+        mid = 1.0
 
-    n_iter: int (optional, default 64)
-        We need to search for the correct distance value (via a safeguarded
-        Newton iteration). This is the max number of iterations to use in
-        such a search.
+        # TODO: This is very inefficient, but will do for now. FIXME
+        ith_distances = distances[i]
+        finite_ith_distances = ith_distances[np.isfinite(ith_distances)]
+        non_zero_dists = finite_ith_distances[finite_ith_distances > 0.0]
+        if non_zero_dists.shape[0] >= local_connectivity:
+            index = int(np.floor(local_connectivity))
+            interpolation = local_connectivity - index
+            if index > 0:
+                rho[i] = non_zero_dists[index - 1]
+                if interpolation > SMOOTH_K_TOLERANCE:
+                    rho[i] += interpolation * (
+                        non_zero_dists[index] - non_zero_dists[index - 1]
+                    )
+            else:
+                rho[i] = interpolation * non_zero_dists[0]
+        elif non_zero_dists.shape[0] > 0:
+            rho[i] = np.max(non_zero_dists)
 
-    local_connectivity: int (optional, default 1)
-        The local connectivity required -- i.e. the number of nearest
-        neighbors that should be assumed to be connected at a local level.
-        The higher this value the more connected the manifold becomes
-        locally. In practice this should be not more than the local intrinsic
-        dimension of the manifold.
+        for n in range(n_iter):
 
-    bandwidth: float (optional, default 1)
-        The target bandwidth of the kernel, larger values will produce
-        larger return values.
+            psum = 0.0
+            for j in range(1, distances.shape[1]):
+                d = distances[i, j] - rho[i]
+                if d > 0:
+                    psum += np.exp(-(d / mid))
+                else:
+                    psum += 1.0
 
-    Returns
-    -------
-    knn_dist: array of shape (n_samples,)
-        The distance to kth nearest neighbor, as suitably approximated.
+            if np.fabs(psum - target) < SMOOTH_K_TOLERANCE:
+                break
 
-    nn_dist: array of shape (n_samples,)
-        The distance to the 1st nearest neighbor for each point.
-    """
+            if psum > target:
+                hi = mid
+                mid = (lo + hi) / 2.0
+            else:
+                lo = mid
+                if hi >= NPY_FLOATMAX:
+                    mid *= 2
+                else:
+                    mid = (lo + hi) / 2.0
+
+        result[i] = mid
+
+        # TODO: This is very inefficient, but will do for now. FIXME
+        if rho[i] > 0.0:
+            mean_ith_distances = np.mean(finite_ith_distances)
+            if result[i] < MIN_K_DIST_SCALE * mean_ith_distances:
+                result[i] = MIN_K_DIST_SCALE * mean_ith_distances
+        else:
+            if result[i] < MIN_K_DIST_SCALE * mean_distances:
+                result[i] = MIN_K_DIST_SCALE * mean_distances
+
+    return result, rho
+
+
+@numba.njit(
+    locals={
+        "psum": numba.types.float32,
+        "lo": numba.types.float32,
+        "mid": numba.types.float32,
+        "hi": numba.types.float32,
+    },
+    parallel=True,
+    fastmath=FASTMATH_FLAGS,
+    cache=True,
+)
+def _smooth_knn_dist_newton(distances, k, n_iter, local_connectivity, bandwidth):
     target = np.log2(k) * bandwidth
     rho = np.zeros(distances.shape[0], dtype=np.float32)
     result = np.zeros(distances.shape[0], dtype=np.float32)
@@ -471,6 +520,66 @@ def smooth_knn_dist(distances, k, n_iter=64, local_connectivity=1.0, bandwidth=1
                 result[i] = MIN_K_DIST_SCALE * mean_distances
 
     return result, rho
+
+
+def smooth_knn_dist(
+    distances,
+    k,
+    n_iter=64,
+    local_connectivity=1.0,
+    bandwidth=1.0,
+    compatibility_layout=True,
+):
+    """Compute a continuous version of the distance to the kth nearest
+    neighbor. That is, this is similar to knn-distance but allows continuous
+    k values rather than requiring an integral k. In essence we are simply
+    computing the distance such that the cardinality of fuzzy set we generate
+    is k.
+
+    Parameters
+    ----------
+    distances: array of shape (n_samples, n_neighbors)
+        Distances to nearest neighbors for each sample. Each row should be a
+        sorted list of distances to a given samples nearest neighbors.
+
+    k: float
+        The number of nearest neighbors to approximate for.
+
+    n_iter: int (optional, default 64)
+        The maximum number of iterations to use in the search for the
+        correct distance value.
+
+    local_connectivity: int (optional, default 1)
+        The local connectivity required -- i.e. the number of nearest
+        neighbors that should be assumed to be connected at a local level.
+        The higher this value the more connected the manifold becomes
+        locally. In practice this should be not more than the local intrinsic
+        dimension of the manifold.
+
+    bandwidth: float (optional, default 1)
+        The target bandwidth of the kernel, larger values will produce
+        larger return values.
+
+    compatibility_layout: bool (optional, default True)
+        Whether to reproduce umap-learn 0.5.x exactly by using the original
+        bisection search. ``False`` uses a safeguarded Newton iteration that
+        converges in far fewer iterations to the same tolerance.
+
+    Returns
+    -------
+    knn_dist: array of shape (n_samples,)
+        The distance to kth nearest neighbor, as suitably approximated.
+
+    nn_dist: array of shape (n_samples,)
+        The distance to the 1st nearest neighbor for each point.
+    """
+    if compatibility_layout:
+        kernel = _smooth_knn_dist_bisection
+    else:
+        kernel = _smooth_knn_dist_newton
+    return kernel(
+        distances, k, int(n_iter), float(local_connectivity), float(bandwidth)
+    )
 
 
 def _rinnd_eligibility(X, n_neighbors, metric, metric_kwds, compatibility_layout):
@@ -1165,6 +1274,7 @@ def fuzzy_simplicial_set(
         knn_dists,
         float(n_neighbors),
         local_connectivity=float(local_connectivity),
+        compatibility_layout=compatibility_layout,
     )
 
     rows, cols, vals, dists = compute_membership_strengths(
@@ -4563,6 +4673,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             dists,
             float(self._n_neighbors),
             local_connectivity=float(adjusted_local_connectivity),
+            compatibility_layout=self._compatibility_layout,
         )
 
         rows, cols, vals, dists = compute_membership_strengths(
