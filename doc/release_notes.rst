@@ -36,6 +36,12 @@ Changes since 0.6.0
   neighbor preservation and label accuracy are at least as high; tearing
   is similar on most datasets, up to about 10% higher on some mid-sized
   ones, and lower on millions of points.
+* With ``compatibility_layout=False``, ``smooth_knn_dist`` finds each
+  point's bandwidth with a safeguarded Newton iteration instead of a binary
+  search. It needs about a third as many iterations, so this step runs
+  1.3-1.7x faster, and the bandwidths agree with the old method to within
+  its convergence tolerance. The compatibility layout still uses the
+  original binary search, so its results are unchanged.
 
 What's new in 0.6
 -----------------
