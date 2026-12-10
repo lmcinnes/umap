@@ -2825,8 +2825,10 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         optimizer that ``optimizer`` and ``compatibility_layout`` select, as
         for UMAP: 'compatibility' is the local update of the reference
         implementation, while 'adam' or 'momentum' is that UMAP optimizer
-        with damped hub steps. UMATO cannot be combined with densMAP,
-        supervised dimension reduction or ``transform``.
+        with damped hub steps and the negative sampling options of the
+        model (``negative_selection_range`` and those listed after it).
+        UMATO cannot be combined with densMAP, supervised dimension
+        reduction or ``transform``.
 
     umato_n_hubs: int or None (optional, default None)
         Target number of hubs for UMATO. None uses a third of the samples, up
@@ -4294,7 +4296,9 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         if self.umato:
             from umap.umato import umato_fit_embed_data
 
-            return umato_fit_embed_data(self, X, n_epochs, init, random_state)
+            return umato_fit_embed_data(
+                self, X, n_epochs, init, random_state, **self._layout_kwds(), **kwargs
+            )
         return simplicial_set_embedding(
             X,
             self.graph_,

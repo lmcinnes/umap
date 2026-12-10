@@ -749,6 +749,46 @@ def test_umap_umato_local_phase_uses_the_resolved_optimizer():
     assert not np.array_equal(modern, embed(optimizer="compatibility"))
 
 
+def test_umap_umato_layout_receives_layout_options_and_fit_arguments(monkeypatch):
+    X, _, _ = _arranged_clusters()
+    received = {}
+    fit_embed_data = umato.umato_fit_embed_data
+
+    def spy(model, *args, **kwargs):
+        received.update(kwargs)
+        return fit_embed_data(model, *args, **kwargs)
+
+    monkeypatch.setattr(umato, "umato_fit_embed_data", spy)
+    model = _umato(n_epochs=5)
+    model.fit(X, fit_argument=1)
+
+    assert received.pop("fit_argument") == 1
+    assert received == model._layout_kwds()
+
+
+def test_umap_umato_local_phase_uses_the_negative_sampling_options(monkeypatch):
+    X, _, _ = _arranged_clusters()
+    options = dict(
+        negative_selection_range=50,
+        negative_sample_scale=0.5,
+        exclude_graph_neighbors=True,
+        negative_sample_scale_adaptation_samples=0,
+    )
+    received = {}
+    optimize_layout = umato.optimize_layout_euclidean
+
+    def spy(*args, **kwargs):
+        received.update(kwargs)
+        return optimize_layout(*args, **kwargs)
+
+    monkeypatch.setattr(umato, "optimize_layout_euclidean", spy)
+    model = _umato(compatibility_layout=False, n_epochs=5, **options)
+    embedding = model.fit_transform(X)
+
+    assert np.all(np.isfinite(embedding))
+    assert {key: received[key] for key in options} == options
+
+
 # --- following the reference implementation on dense data ---------------------
 
 

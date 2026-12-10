@@ -521,11 +521,13 @@ supports them. The selection range, graph-neighbor exclusion, and
 explicit scale are available for large Euclidean Adam and momentum
 layouts, while automatic scale adaptation is specific to Adam. For small
 Euclidean layouts only graph-neighbor exclusion is applicable. These
-controls are not used by compatibility layout, DensMAP or UMATO. For a
-generic non-Euclidean output metric only ``negative_selection_range`` is
-used, with a small force-ranked set of candidates. The defaults are
-designed to work without any special handling, so changing these values
-should generally be accompanied by quality and runtime measurements.
+controls are not used by compatibility layout or DensMAP. For a generic
+non-Euclidean output metric only ``negative_selection_range`` is used,
+with a small force-ranked set of candidates. With UMATO, these controls
+apply in the same way to its local phase when it uses Adam or momentum.
+The defaults are designed to work without any special handling, so
+changing these values should generally be accompanied by quality and
+runtime measurements.
 
 Specialized layout objectives
 -----------------------------

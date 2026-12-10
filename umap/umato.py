@@ -851,12 +851,16 @@ def optimize_local_layout_modern(
     parallel=False,
     verbose=False,
     tqdm_kwds=None,
+    **layout_kwds,
 ):
     """The local phase of UMATO with UMAP's Adam or momentum optimizer.
 
     Each point takes the step that the optimizer computes from its own row
     of :func:`symmetric_local_graph`, and the step of every hub is then
     scaled by ``hub_step_scale``. ``embedding`` is updated in place.
+
+    Other keyword arguments, such as ``negative_selection_range``, are
+    passed to :func:`umap.layouts.optimize_layout_euclidean`.
     """
     graph = symmetric_local_graph(local, is_hub)
     step_scale = np.where(is_hub, hub_step_scale, 1.0).astype(np.float32)
@@ -885,6 +889,7 @@ def optimize_local_layout_modern(
         good_initialization=True,
         random_state=random_state,
         vertex_step_scale=step_scale,
+        **layout_kwds,
     )
 
 
@@ -945,6 +950,10 @@ def umato_embedding(
     parallel=False,
     verbose=False,
     tqdm_kwds=None,
+    negative_selection_range="auto",
+    negative_sample_scale=None,
+    exclude_graph_neighbors=False,
+    negative_sample_scale_adaptation_samples=128,
 ):
     """Embed the data with UMATO, reusing UMAP's neighbors and fuzzy graph.
 
@@ -1001,6 +1010,18 @@ def umato_embedding(
     parallel, verbose: bool
 
     tqdm_kwds: dict or None
+
+    negative_selection_range: "auto", int or float
+        Negative sampling window of UMAP's Adam and momentum optimizers (see
+        :class:`umap.UMAP`). The local phase uses this and the three options
+        below when ``optimizer`` is "adam" or "momentum"; the local update of
+        the reference implementation does not use them.
+
+    negative_sample_scale: float or None
+
+    exclude_graph_neighbors: bool
+
+    negative_sample_scale_adaptation_samples: int
 
     Returns
     -------
@@ -1089,6 +1110,12 @@ def umato_embedding(
             parallel=parallel,
             verbose=verbose,
             tqdm_kwds=tqdm_kwds,
+            negative_selection_range=negative_selection_range,
+            negative_sample_scale=negative_sample_scale,
+            exclude_graph_neighbors=exclude_graph_neighbors,
+            negative_sample_scale_adaptation_samples=(
+                negative_sample_scale_adaptation_samples
+            ),
         )
     else:
         optimize_local_layout(
@@ -1169,7 +1196,19 @@ def validate_umato_parameters(model):
         )
 
 
-def umato_fit_embed_data(model, X, n_epochs, init, random_state):
+def umato_fit_embed_data(
+    model,
+    X,
+    n_epochs,
+    init,
+    random_state,
+    optimizer=None,
+    negative_selection_range="auto",
+    negative_sample_scale=None,
+    exclude_graph_neighbors=False,
+    negative_sample_scale_adaptation_samples=128,
+    **kwargs,
+):
     """Lay out a fitted :class:`umap.UMAP` model with UMATO.
 
     This replaces :func:`umap.umap_.simplicial_set_embedding` when
@@ -1177,6 +1216,14 @@ def umato_fit_embed_data(model, X, n_epochs, init, random_state):
     It also sets the fitted attributes ``umato_hubs_`` and
     ``umato_hub_info_`` (with indices into the uniqued data if
     ``unique=True``).
+
+    Like ``simplicial_set_embedding``, it is called with the layout options
+    of ``model`` and with the keyword arguments given to ``fit``. The local
+    phase uses the resolved ``optimizer`` and, with Adam or momentum, the
+    negative sampling options. The other layout options configure UMAP's own
+    initialization and layout, which UMATO replaces with its two phases, so
+    they are accepted in ``kwargs`` and not used, as are any other keyword
+    arguments.
     """
     if model._supervised:
         raise ValueError("Supervised dimension reduction is not supported with UMATO")
@@ -1223,7 +1270,13 @@ def umato_fit_embed_data(model, X, n_epochs, init, random_state):
         learning_rate=model.learning_rate,
         repulsion_strength=model.repulsion_strength,
         negative_sample_rate=model.negative_sample_rate,
-        optimizer=model._optimizer,
+        optimizer=optimizer,
+        negative_selection_range=negative_selection_range,
+        negative_sample_scale=negative_sample_scale,
+        exclude_graph_neighbors=exclude_graph_neighbors,
+        negative_sample_scale_adaptation_samples=(
+            negative_sample_scale_adaptation_samples
+        ),
         parallel=model.random_state is None,
         verbose=model.verbose,
         tqdm_kwds=model.tqdm_kwds,
