@@ -607,6 +607,26 @@ def test_umap_umato_rejects_invalid_parameters(kwargs, message):
         _umato(**kwargs).fit(X)
 
 
+def test_umap_umato_checks_n_hubs_before_building_the_graph(monkeypatch):
+    import umap.umap_ as umap_
+
+    def build_graph(*args, **kwargs):
+        raise AssertionError("umato_n_hubs was not checked before the graph")
+
+    monkeypatch.setattr(umap_, "fuzzy_simplicial_set", build_graph)
+    X, _, _ = _arranged_clusters()
+    with pytest.raises(ValueError, match="smaller than the number of samples"):
+        _umato(umato_n_hubs=X.shape[0]).fit(X)
+
+
+def test_umap_umato_checks_n_hubs_against_the_unique_samples():
+    X, _, _ = _arranged_clusters()
+    X = np.vstack([X[:60], X[:60], X[:60]])
+    # 100 hubs fit in the 180 samples, but not in their 60 unique rows.
+    with pytest.raises(ValueError, match=r"number of samples \(60\)"):
+        _umato(unique=True, umato_n_hubs=100).fit(X)
+
+
 def test_umap_umato_rejects_supervised_fit():
     X, labels, _ = _arranged_clusters()
     with pytest.raises(ValueError, match="Supervised"):

@@ -2832,7 +2832,8 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
 
     umato_n_hubs: int or None (optional, default None)
         Target number of hubs for UMATO. None uses a third of the samples, up
-        to 300.
+        to 300. Otherwise it must be at least 2 and smaller than the number
+        of samples (of unique samples with ``unique=True``).
 
     umato_global_epochs: int or None (optional, default None)
         Number of epochs of the UMATO global phase that lays out the hubs.

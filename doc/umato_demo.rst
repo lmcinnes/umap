@@ -352,7 +352,8 @@ way. A few parameters have a UMATO-specific meaning:
 - ``umato_n_hubs``: the target number of hubs. By default UMATO uses a
   third of the points, up to 300. More hubs give a finer skeleton, but
   the global phase uses every pair of hubs, so its cost grows
-  quadratically with the number of hubs.
+  quadratically with the number of hubs. The number of hubs must be at
+  least 2 and smaller than the number of points.
 - ``umato_global_epochs``: the number of epochs of the global phase that
   lays out the hubs. The default is 100.
 

@@ -1160,16 +1160,32 @@ def _is_positive_int(value, minimum):
     )
 
 
+def _check_n_hubs_fits(n_hubs, n_samples):
+    """Hubs are chosen among the samples, so there must be fewer of them."""
+    if n_hubs >= n_samples:
+        raise ValueError(
+            f"umato_n_hubs ({n_hubs}) must be smaller than the number of "
+            f"samples ({n_samples})"
+        )
+
+
 def validate_umato_parameters(model):
-    """Check the parameters of a :class:`umap.UMAP` model with ``umato=True``."""
+    """Check the parameters of a :class:`umap.UMAP` model with ``umato=True``.
+
+    This runs when ``fit`` validates its parameters, before the nearest
+    neighbors are computed, so ``umato_n_hubs`` is checked against the number
+    of samples being fitted.
+    """
     from umap.umap_ import UMAP
 
     if not isinstance(model.umato, (bool, np.bool_)):
         raise ValueError("umato must be True or False")
     if type(model)._fit_embed_data is not UMAP._fit_embed_data:
         raise ValueError(f"umato=True is not supported by {type(model).__name__}")
-    if model.umato_n_hubs is not None and not _is_positive_int(model.umato_n_hubs, 2):
-        raise ValueError("umato_n_hubs must be None or an integer of at least 2")
+    if model.umato_n_hubs is not None:
+        if not _is_positive_int(model.umato_n_hubs, 2):
+            raise ValueError("umato_n_hubs must be None or an integer of at least 2")
+        _check_n_hubs_fits(model.umato_n_hubs, model._raw_data.shape[0])
     if model.umato_global_epochs is not None and not _is_positive_int(
         model.umato_global_epochs, 1
     ):
@@ -1231,11 +1247,10 @@ def umato_fit_embed_data(
     n_hubs = model.umato_n_hubs
     if n_hubs is None:
         n_hubs = default_n_hubs(n_samples)
-    elif n_hubs >= n_samples:
-        raise ValueError(
-            f"umato_n_hubs ({n_hubs}) must be smaller than the number of "
-            f"samples ({n_samples})"
-        )
+    else:
+        # With unique=True, X holds only the unique samples, which can be
+        # fewer than the samples that validate_umato_parameters counted.
+        _check_n_hubs_fits(n_hubs, n_samples)
 
     metric = resolve_dense_metric(
         model._input_distance_func, model.metric, model._sparse_data
