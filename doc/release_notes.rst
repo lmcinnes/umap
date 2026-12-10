@@ -16,6 +16,12 @@ Changes since 0.6.0
   hard negatives off). This affects only the new pipeline
   (``compatibility_layout=False``); the compatibility layout and DensMAP are
   unchanged.
+* With ``compatibility_layout=False``, ``smooth_knn_dist`` finds each
+  point's bandwidth with a safeguarded Newton iteration instead of a binary
+  search. It needs about a third as many iterations, so this step runs
+  1.3-1.7x faster, and the bandwidths agree with the old method to within
+  its convergence tolerance. The compatibility layout still uses the
+  original binary search, so its results are unchanged.
 
 What's new in 0.6
 -----------------

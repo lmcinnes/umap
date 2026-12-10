@@ -406,12 +406,15 @@ def knn(indices, nn_data):  # pragma: no cover
     return num_correct / (nn_data.shape[0] * 10)
 
 
-def smooth_knn(nn_data, local_connectivity=1.0):
+def smooth_knn(nn_data, local_connectivity=1.0, compatibility_layout=True):
     knn_indices, knn_dists, _ = nearest_neighbors(
         nn_data, 10, "euclidean", {}, False, np.random
     )
     sigmas, rhos = smooth_knn_dist(
-        knn_dists, 10.0, local_connectivity=local_connectivity
+        knn_dists,
+        10.0,
+        local_connectivity=local_connectivity,
+        compatibility_layout=compatibility_layout,
     )
     shifted_dists = knn_dists - rhos[:, np.newaxis]
     shifted_dists[shifted_dists < 0.0] = 0.0
@@ -484,8 +487,9 @@ def test_nn_descent_neighbor_accuracy_callable_metric(nn_data):
     assert knn(knn_indices, nn_data) >= 0.95
 
 
-def test_smooth_knn_dist_l1norms(nn_data):
-    norms = smooth_knn(nn_data)
+@pytest.mark.parametrize("compatibility_layout", [True, False])
+def test_smooth_knn_dist_l1norms(nn_data, compatibility_layout):
+    norms = smooth_knn(nn_data, compatibility_layout=compatibility_layout)
     assert_array_almost_equal(
         norms,
         1.0 + np.log2(10) * np.ones(norms.shape[0]),
@@ -494,8 +498,11 @@ def test_smooth_knn_dist_l1norms(nn_data):
     )
 
 
-def test_smooth_knn_dist_l1norms_w_connectivity(nn_data):
-    norms = smooth_knn(nn_data, local_connectivity=1.75)
+@pytest.mark.parametrize("compatibility_layout", [True, False])
+def test_smooth_knn_dist_l1norms_w_connectivity(nn_data, compatibility_layout):
+    norms = smooth_knn(
+        nn_data, local_connectivity=1.75, compatibility_layout=compatibility_layout
+    )
     assert_array_almost_equal(
         norms,
         1.0 + np.log2(10) * np.ones(norms.shape[0]),
@@ -505,7 +512,8 @@ def test_smooth_knn_dist_l1norms_w_connectivity(nn_data):
     )
 
 
-def test_smooth_knn_dist_disconnected_neighbors():
+@pytest.mark.parametrize("compatibility_layout", [True, False])
+def test_smooth_knn_dist_disconnected_neighbors(compatibility_layout):
     """Neighbours pruned by disconnection_distance carry an inf distance. They
     must not enter the MIN_K_DIST_SCALE floor (np.mean of a row with inf is
     inf), which previously made sigma inf and every remaining edge of such a
@@ -515,7 +523,9 @@ def test_smooth_knn_dist_disconnected_neighbors():
     dists = np.sort(rng.uniform(0.5, 2.0, size=(20, k)), axis=1).astype(np.float32)
     dists[:, 0] = 0.0  # self
     dists[:10, 7:] = np.inf  # three pruned neighbours in the first ten rows
-    sigmas, rhos = smooth_knn_dist(dists, float(k))
+    sigmas, rhos = smooth_knn_dist(
+        dists, float(k), compatibility_layout=compatibility_layout
+    )
     assert np.all(np.isfinite(sigmas)), "sigma is inf for rows with pruned neighbours"
     # rho is still the distance to the nearest (finite) neighbour
     assert_array_almost_equal(rhos, dists[:, 1])
@@ -531,7 +541,9 @@ def test_smooth_knn_dist_disconnected_neighbors():
         err_msg="Smooth knn-dists does not give expected norms with pruned neighbours",
     )
     # and the finite rows are untouched by the change
-    sigmas_finite, rhos_finite = smooth_knn_dist(dists[10:], float(k))
+    sigmas_finite, rhos_finite = smooth_knn_dist(
+        dists[10:], float(k), compatibility_layout=compatibility_layout
+    )
     assert_array_almost_equal(sigmas[10:], sigmas_finite, decimal=5)
 
 
