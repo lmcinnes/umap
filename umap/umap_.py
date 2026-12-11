@@ -44,7 +44,11 @@ from umap.utils import (
 )
 from umap.spectral import spectral_layout, tswspectral_layout
 from umap.layouts import (
+    VERTEX_ORDER_MIN_SIZE,
+    _atomic_fetch_add_at,
+    hierarchy_vertex_order,
     optimize_layout_euclidean,
+    rcm_vertex_order,
     optimize_layout_generic,
     optimize_layout_inverse,
     resolve_negative_selection_range,
@@ -1060,37 +1064,190 @@ def _fuzzy_set_operation_fill(
     return result_indices, result_data
 
 
+@numba.njit(inline="always")
+def _sort_csr_segment(indices, data, start, end):
+    """Sort indices[start:end] ascending, carrying data along."""
+    if end - start <= 32:
+        for i in range(start + 1, end):
+            column = indices[i]
+            value = data[i]
+            j = i - 1
+            while j >= start and indices[j] > column:
+                indices[j + 1] = indices[j]
+                data[j + 1] = data[j]
+                j -= 1
+            indices[j + 1] = column
+            data[j + 1] = value
+    else:
+        order = np.argsort(indices[start:end], kind="mergesort")
+        sorted_indices = indices[start:end][order]
+        sorted_data = data[start:end][order]
+        indices[start:end] = sorted_indices
+        data[start:end] = sorted_data
+
+
+@numba.njit(cache=True)
+def _exclusive_cumsum(counts):
+    offsets = np.empty(counts.shape[0] + 1, dtype=np.int64)
+    offsets[0] = 0
+    for i in range(counts.shape[0]):
+        offsets[i + 1] = offsets[i] + counts[i]
+    return offsets
+
+
+@numba.njit(parallel=True, cache=True)
+def _canonical_csr(indptr, indices, data):
+    """Rows sorted by column, duplicates summed, zeros dropped.
+
+    The same result as scipy's ``sum_duplicates()`` then ``eliminate_zeros()``,
+    computed in parallel over rows.
+    """
+    n_rows = indptr.shape[0] - 1
+    work_indices = indices.astype(np.int32)
+    work_data = data.copy()
+    counts = np.zeros(n_rows, dtype=np.int64)
+    for row in numba.prange(n_rows):
+        start = indptr[row]
+        end = indptr[row + 1]
+        _sort_csr_segment(work_indices, work_data, start, end)
+        output = start
+        position = start
+        while position < end:
+            column = work_indices[position]
+            value = work_data[position]
+            position += 1
+            while position < end and work_indices[position] == column:
+                value += work_data[position]
+                position += 1
+            if value != 0:
+                work_indices[output] = column
+                work_data[output] = value
+                output += 1
+        counts[row] = output - start
+    result_indptr = _exclusive_cumsum(counts)
+    result_indices = np.empty(result_indptr[n_rows], dtype=np.int32)
+    result_data = np.empty(result_indptr[n_rows], dtype=data.dtype)
+    for row in numba.prange(n_rows):
+        source = indptr[row]
+        target = result_indptr[row]
+        for offset in range(counts[row]):
+            result_indices[target + offset] = work_indices[source + offset]
+            result_data[target + offset] = work_data[source + offset]
+    return result_indptr, result_indices, result_data
+
+
+@numba.njit(parallel=True, cache=True)
+def _csr_transpose(indptr, indices, data, n_columns):
+    """Transpose of a CSR matrix, as CSR with sorted rows, in parallel.
+
+    Entries are scattered into their columns with atomic cursors and each
+    column is then sorted, so the result does not depend on thread timing.
+    """
+    n_rows = indptr.shape[0] - 1
+    counts = np.zeros(n_columns, dtype=np.int64)
+    for row in numba.prange(n_rows):
+        for position in range(indptr[row], indptr[row + 1]):
+            _atomic_fetch_add_at(counts, indices[position], 1)
+    result_indptr = _exclusive_cumsum(counts)
+    cursors = result_indptr[:n_columns].copy()
+    result_indices = np.empty(result_indptr[n_columns], dtype=np.int32)
+    result_data = np.empty(result_indptr[n_columns], dtype=data.dtype)
+    for row in numba.prange(n_rows):
+        for position in range(indptr[row], indptr[row + 1]):
+            target = _atomic_fetch_add_at(cursors, indices[position], 1)
+            result_indices[target] = row
+            result_data[target] = data[position]
+    for column in numba.prange(n_columns):
+        _sort_csr_segment(
+            result_indices, result_data, result_indptr[column], result_indptr[column + 1]
+        )
+    return result_indptr, result_indices, result_data
+
+
+@numba.njit(parallel=True, cache=True)
+def _count_zeros(values):
+    zeros = 0
+    for i in numba.prange(values.shape[0]):
+        if values[i] == 0:
+            zeros += 1
+    return zeros
+
+
 def _fuzzy_set_operation(graph, set_op_mix_ratio):
     graph = graph.tocsr()
-    graph.sum_duplicates()
-    graph.eliminate_zeros()
-    graph.sort_indices()
-    transpose = graph.transpose().tocsr()
+    n_rows, n_columns = graph.shape
+    # Parallel equivalents of sum_duplicates, eliminate_zeros, sort_indices
+    # and transpose().tocsr(), which are single-threaded in scipy.
+    indptr, indices, data = _canonical_csr(
+        graph.indptr.astype(np.int64), graph.indices, graph.data
+    )
+    transpose_indptr, transpose_indices, transpose_data = _csr_transpose(
+        indptr, indices, data, n_columns
+    )
     row_counts = _fuzzy_set_operation_counts(
-        graph.indptr,
-        graph.indices,
-        transpose.indptr,
-        transpose.indices,
+        indptr,
+        indices,
+        transpose_indptr,
+        transpose_indices,
         set_op_mix_ratio,
     )
-    result_indptr = np.empty(graph.shape[0] + 1, dtype=np.int64)
-    result_indptr[0] = 0
-    np.cumsum(row_counts, out=result_indptr[1:])
+    result_indptr = _exclusive_cumsum(row_counts)
     result_indices, result_data = _fuzzy_set_operation_fill(
-        graph.indptr,
-        graph.indices,
-        graph.data,
-        transpose.indptr,
-        transpose.indices,
-        transpose.data,
+        indptr,
+        indices,
+        data,
+        transpose_indptr,
+        transpose_indices,
+        transpose_data,
         result_indptr,
         set_op_mix_ratio,
     )
     result = scipy.sparse.csr_matrix(
         (result_data, result_indices, result_indptr), shape=graph.shape
     )
-    result.eliminate_zeros()
+    if _count_zeros(result.data) > 0:
+        result.eliminate_zeros()
     return result
+
+
+@numba.njit(parallel=True, cache=True)
+def _all_rows_finite(X):
+    """Whether every value of a 2-D array is finite, checked in parallel.
+
+    Each row is summed in float64, so a row with a NaN or infinity reports
+    non-finite; a false alarm (a finite row whose sum overflows) only sends
+    the caller to the exact check.
+    """
+    bad_rows = 0
+    for row in numba.prange(X.shape[0]):
+        total = 0.0
+        for column in range(X.shape[1]):
+            total += X[row, column]
+        if not np.isfinite(total):
+            bad_rows += 1
+    return bad_rows == 0
+
+
+def _check_float32_input(X, ensure_all_finite):
+    """``check_array`` for float32 input, with a parallel finite check.
+
+    scikit-learn's finite check is a single-threaded pass over the whole
+    array. Dense input is converted without it and then checked in parallel;
+    only if that check fails (or the input is sparse) does scikit-learn's own
+    check run, so error messages are unchanged.
+    """
+    X = check_array(
+        X, dtype=np.float32, accept_sparse="csr", order="C", ensure_all_finite=False
+    )
+    if ensure_all_finite and (scipy.sparse.issparse(X) or not _all_rows_finite(X)):
+        X = check_array(
+            X,
+            dtype=np.float32,
+            accept_sparse="csr",
+            order="C",
+            ensure_all_finite=ensure_all_finite,
+        )
+    return X
 
 
 def fuzzy_simplicial_set(
@@ -2050,6 +2207,7 @@ def simplicial_set_embedding(
 
     graph.eliminate_zeros()
 
+    vertex_hierarchy = None
     if isinstance(init, str) and init == "random":
         embedding = random_state.uniform(
             low=-10.0, high=10.0, size=(graph.shape[0], n_components)
@@ -2108,6 +2266,8 @@ def simplicial_set_embedding(
         )
     elif isinstance(init, str) and init == "recursive":
         # Use label propagation initialization
+        if not compatibility_layout and not densmap:
+            vertex_hierarchy = []
         embedding = recursive_init(
             graph.tocsr() if compatibility_layout else graph,
             data,
@@ -2119,6 +2279,7 @@ def simplicial_set_embedding(
             coarsening_ratio=recursive_coarsening_ratio,
             coarse_layout_weights=coarse_layout_weights,
             coarsen_on_layout_weights=coarsen_on_layout_weights,
+            _hierarchy=vertex_hierarchy,
             **_validate_recursive_init_kwds(recursive_init_kwds),
         )
     else:
@@ -2233,6 +2394,17 @@ def simplicial_set_embedding(
         else:
             if verbose:
                 print(ts() + f" Using {optimizer} layout optimizer")
+            # Renumber vertices so the attractive gathers stay local (see
+            # umap.layouts.VERTEX_ORDER_MIN_SIZE): from the recursive init's
+            # coarsening hierarchy when there is one, else by reverse
+            # Cuthill-McKee on the layout graph.
+            vertex_order = None
+            if not densmap and graph.shape[0] >= VERTEX_ORDER_MIN_SIZE:
+                if vertex_hierarchy:
+                    vertex_order = hierarchy_vertex_order(vertex_hierarchy)
+                else:
+                    vertex_order = rcm_vertex_order(graph.indptr, graph.indices)
+            vertex_hierarchy = None
             embedding = optimize_layout_euclidean(
                 embedding,
                 embedding,
@@ -2267,7 +2439,8 @@ def simplicial_set_embedding(
                 exclude_graph_neighbors=exclude_graph_neighbors,
                 negative_sample_scale_adaptation_samples=negative_sample_scale_adaptation_samples,
                 densmap=densmap,
-                _enable_l9=True,
+                _enable_radial_tables=True,
+                _vertex_order=vertex_order,
             )
 
     else:
@@ -3778,13 +3951,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 X, dtype=np.uint8, order="C", ensure_all_finite=ensure_all_finite
             )
         else:
-            X = check_array(
-                X,
-                dtype=np.float32,
-                accept_sparse="csr",
-                order="C",
-                ensure_all_finite=ensure_all_finite,
-            )
+            X = _check_float32_input(X, ensure_all_finite)
             if scipy.sparse.issparse(X):
                 # The sparse code expects a csr_matrix, not a csr_array
                 X = scipy.sparse.csr_matrix(X)
@@ -4490,13 +4657,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 X, dtype=np.uint8, order="C", ensure_all_finite=ensure_all_finite
             )
         else:
-            X = check_array(
-                X,
-                dtype=np.float32,
-                accept_sparse="csr",
-                order="C",
-                ensure_all_finite=ensure_all_finite,
-            )
+            X = _check_float32_input(X, ensure_all_finite)
             if scipy.sparse.issparse(X):
                 # The sparse code expects a csr_matrix, not a csr_array
                 X = scipy.sparse.csr_matrix(X)
@@ -5066,13 +5227,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 X, dtype=np.uint8, order="C", ensure_all_finite=ensure_all_finite
             )
         else:
-            X = check_array(
-                X,
-                dtype=np.float32,
-                accept_sparse="csr",
-                order="C",
-                ensure_all_finite=ensure_all_finite,
-            )
+            X = _check_float32_input(X, ensure_all_finite)
             if scipy.sparse.issparse(X):
                 # The sparse code expects a csr_matrix, not a csr_array
                 X = scipy.sparse.csr_matrix(X)
