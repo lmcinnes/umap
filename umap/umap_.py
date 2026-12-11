@@ -4032,6 +4032,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     counts[most_common],
                 )
             # We'll expose an inverse map when unique=True for users to map from our internal structures to their data
+            self._unique_index_ = index
             self._unique_inverse_ = inverse
             self._data_was_uniqued = True
             # Use the unique subset for processing
@@ -4719,6 +4720,12 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         random_state = check_random_state(self.transform_seed)
         rng_state = random_state.randint(INT32_MIN, INT32_MAX, 3).astype(np.int64)
 
+        unique_index = None
+        if self.unique and hasattr(self, "_unique_inverse_"):
+            unique_index = getattr(self, "_unique_index_", None)
+            if unique_index is None:
+                _, unique_index = np.unique(self._unique_inverse_, return_index=True)
+
         if self.metric == "precomputed":
             warn(
                 "Transforming new data with precomputed metric. "
@@ -4764,11 +4771,16 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 dists = np.take_along_axis(dists, sorted_idx, axis=1)
             assert np.min(indices) >= 0 and np.min(dists) >= 0.0
         elif self._small_data:
+            raw_data = (
+                self._raw_data[unique_index]
+                if unique_index is not None
+                else self._raw_data
+            )
             try:
                 # sklearn pairwise_distances fails for callable metric on sparse data
                 _m = self.metric if self._sparse_data else self._input_distance_func
                 dmat = dist.numba_aware_pairwise_distances(
-                    X, metric=_m, Y=self._raw_data, **self._metric_kwds
+                    X, metric=_m, Y=raw_data, **self._metric_kwds
                 )
             except (TypeError, ValueError):
                 # metric is numba.jit'd or not supported by sklearn,
@@ -4779,7 +4791,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                         _m = dist.named_distances[self.metric]
                         dmat = dist.pairwise_special_metric(
                             X.toarray(),
-                            self._raw_data.toarray(),
+                            raw_data.toarray(),
                             metric=_m,
                             kwds=self._metric_kwds,
                             ensure_all_finite=ensure_all_finite,
@@ -4787,7 +4799,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     else:
                         dmat = dist.pairwise_special_metric(
                             X,
-                            self._raw_data,
+                            raw_data,
                             metric=self._input_distance_func,
                             kwds=self._metric_kwds,
                             ensure_all_finite=ensure_all_finite,
@@ -4795,7 +4807,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 else:
                     dmat = dist.pairwise_special_metric(
                         X,
-                        self._raw_data,
+                        raw_data,
                         metric=self._input_distance_func,
                         kwds=self._metric_kwds,
                         ensure_all_finite=ensure_all_finite,
@@ -4821,8 +4833,12 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         else:
             epsilon = 0.24 if self._knn_search_index._angular_trees else 0.12
             indices, dists = self._knn_search_index.query(
-                X, self.n_neighbors, epsilon=epsilon
+                X, self._n_neighbors, epsilon=epsilon
             )
+
+        if unique_index is not None:
+            valid = indices >= 0
+            indices[valid] = unique_index[indices[valid]]
 
         dists = dists.astype(np.float32, order="C")
         # Exclude disconnected neighbors from the graph and bandwidth calculation.
