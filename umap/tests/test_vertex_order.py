@@ -8,11 +8,15 @@ from umap import layouts
 from umap.umap_ import make_epochs_per_sample
 
 
-def _random_graph(n, k, seed=0):
+def _random_graph(n, k, seed=0, hub_degree=0):
     rng = np.random.RandomState(seed)
     rows = np.repeat(np.arange(n), k)
     cols = rng.randint(0, n, n * k)
-    weights = rng.uniform(0.05, 1.0, n * k).astype(np.float32)
+    # Optionally one hub row, long enough for the permutation's argsort path.
+    hub_cols = rng.choice(np.arange(1, n), hub_degree, replace=False)
+    rows = np.concatenate([rows, np.zeros(hub_degree, dtype=rows.dtype)])
+    cols = np.concatenate([cols, hub_cols])
+    weights = rng.uniform(0.05, 1.0, rows.shape[0]).astype(np.float32)
     graph = sp.coo_matrix((weights, (rows, cols)), shape=(n, n)).tocsr()
     graph = graph.maximum(graph.T).tocsr()
     graph.setdiag(0)
@@ -21,8 +25,9 @@ def _random_graph(n, k, seed=0):
     return graph
 
 
-def test_permute_layout_graph_round_trip():
-    graph = _random_graph(500, 6)
+@pytest.mark.parametrize("hub_degree", [0, 300])
+def test_permute_layout_graph_round_trip(hub_degree):
+    graph = _random_graph(500, 6, hub_degree=hub_degree)
     eps = make_epochs_per_sample(graph.data, 200)
     perm = np.random.RandomState(1).permutation(500)
     indptr, indices, new_eps, data, inverse = layouts._permute_layout_graph(
@@ -149,8 +154,9 @@ def test_fit_uses_recursive_init_hierarchy(monkeypatch):
     assert np.mean(y[ind] == y) > 0.99
 
 
-def test_permute_to_rates_matches_permute_then_convert():
-    graph = _random_graph(700, 6, seed=11)
+@pytest.mark.parametrize("hub_degree", [0, 300])
+def test_permute_to_rates_matches_permute_then_convert(hub_degree):
+    graph = _random_graph(700, 6, seed=11, hub_degree=hub_degree)
     eps = make_epochs_per_sample(graph.data, 200)
     perm = np.random.RandomState(12).permutation(700)
     indptr, indices, new_eps, _, inverse = layouts._permute_layout_graph(

@@ -2368,6 +2368,19 @@ def _gather_rows(source, order, out):
 # window copy, so they do not depend on vertex numbering at all.
 VERTEX_ORDER_MIN_SIZE = 4096
 
+# Rows up to this degree are insertion-sorted while they are permuted; longer
+# rows (hubs of a symmetrized kNN graph can reach O(n)) are argsorted once,
+# avoiding the O(degree^2) insertion sort.
+_PERMUTE_INSERTION_SORT_MAX_DEGREE = 128
+
+
+@numba.njit(inline="always")
+def _reorder_segment(values, start, order):
+    """``values[start:start + len(order)] = values[start + order]``."""
+    segment = values[start : start + order.shape[0]].copy()
+    for k in range(order.shape[0]):
+        values[start + k] = segment[order[k]]
+
 
 @numba.njit(parallel=True, cache=True)
 def _permute_csr_rows(indptr, indices, epochs_per_sample, data, perm, inverse, new_indptr):
@@ -2386,12 +2399,22 @@ def _permute_csr_rows(indptr, indices, epochs_per_sample, data, perm, inverse, n
         start = new_indptr[row]
         old_start = indptr[old]
         degree = indptr[old + 1] - old_start
+        if degree > _PERMUTE_INSERTION_SORT_MAX_DEGREE:
+            for k in range(degree):
+                new_indices[start + k] = inverse[indices[old_start + k]]
+                new_eps[start + k] = epochs_per_sample[old_start + k]
+                new_data[start + k] = data[old_start + k]
+            order = np.argsort(new_indices[start : start + degree], kind="mergesort")
+            _reorder_segment(new_indices, start, order)
+            _reorder_segment(new_eps, start, order)
+            _reorder_segment(new_data, start, order)
+            continue
         for k in range(degree):
             column = inverse[indices[old_start + k]]
             eps = epochs_per_sample[old_start + k]
             weight = data[old_start + k]
             j = start + k
-            # Insertion sort by new column index (rows are short).
+            # Insertion sort by new column index (the row is short).
             while j > start and new_indices[j - 1] > column:
                 new_indices[j] = new_indices[j - 1]
                 new_eps[j] = new_eps[j - 1]
@@ -2417,6 +2440,14 @@ def _permute_csr_rows_to_rates(indptr, indices, epochs_per_sample, perm, inverse
         start = new_indptr[row]
         old_start = indptr[old]
         degree = indptr[old + 1] - old_start
+        if degree > _PERMUTE_INSERTION_SORT_MAX_DEGREE:
+            for k in range(degree):
+                new_indices[start + k] = inverse[indices[old_start + k]]
+                new_rates[start + k] = _firing_rate_of(epochs_per_sample[old_start + k])
+            order = np.argsort(new_indices[start : start + degree], kind="mergesort")
+            _reorder_segment(new_indices, start, order)
+            _reorder_segment(new_rates, start, order)
+            continue
         for k in range(degree):
             column = inverse[indices[old_start + k]]
             rate = _firing_rate_of(epochs_per_sample[old_start + k])
@@ -3528,6 +3559,9 @@ def optimize_layout_euclidean(
     _table_key = None
     _repulsion_table = None
     _new_key = None
+    # Whether the stateful schedule arrays reflect the current epoch (always
+    # true unless stateless_schedule; the radial-table path does not update them).
+    stateful_schedule_current = not stateless_schedule
     window_positions = np.zeros((0, dim), dtype=np.float32)
     negative_hash_key = (
         random_state.randint(np.iinfo(np.int64).max, dtype=np.int64)
@@ -3846,10 +3880,14 @@ def optimize_layout_euclidean(
                         int(negative_hash_key),
                         window_positions,
                     )
+                    stateful_schedule_current = False
                 else:
-                    if stateless_schedule:
-                        # Table ineligible this epoch: hand the general kernel
-                        # the equivalent stateful schedule for this epoch.
+                    if not stateful_schedule_current:
+                        # Table ineligible after table epochs (or from the
+                        # start): hand the general kernel the equivalent
+                        # stateful schedule once, then let it carry that
+                        # schedule forward. Rebuilding every epoch would
+                        # redraw negatives already drawn at late firings.
                         if epochs_per_sample is None:
                             epochs_per_sample = _epochs_per_sample_from_rates(
                                 edge_firing_rates
@@ -3861,6 +3899,7 @@ def optimize_layout_euclidean(
                         ) = _stateful_schedule_at(
                             epochs_per_sample, negative_sample_rate, n
                         )
+                        stateful_schedule_current = True
                     optimize_layout_euclidean_single_epoch_adam(
                         head_embedding,
                         tail_embedding,

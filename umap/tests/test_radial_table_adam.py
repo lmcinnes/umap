@@ -311,6 +311,23 @@ def test_stateful_schedule_at_agrees_with_firing():
         assert np.mean(due != fires) < 1e-3
 
 
+def test_ineligible_fit_builds_stateful_schedule_once(monkeypatch):
+    # Rebuilding every epoch would redraw negatives already drawn at late
+    # firings (~10% extra repulsion); the general kernel must carry it forward.
+    built = []
+    schedule_at = layouts._stateful_schedule_at
+
+    def traced(*args):
+        built.append(args[2])
+        return schedule_at(*args)
+
+    monkeypatch.setattr(layouts, "_stateful_schedule_at", traced)
+    x = np.random.RandomState(31).normal(size=(1300, 4)).astype(np.float32)
+    y = UMAP(compatibility_layout=False, optimizer="adam", init="random", n_neighbors=10,
+             n_epochs=12, n_jobs=1, random_state=42, a=1.5, b=2.0).fit_transform(x)
+    assert np.isfinite(y).all()
+    assert built == [0]
+
 @pytest.mark.parametrize("b", [0.6, 0.895, 1.2])
 def test_attraction_table_matches_direct(b):
     a = 1.577
