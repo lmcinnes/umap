@@ -8,14 +8,40 @@ Changes since 0.6.0
 
 * ``negative_selection_range`` now defaults to ``"auto"``, which sizes the
   hard-negative window from the data: 15% of the points, at least 1,000 and
-  at most 200,000. Hard negatives are now used from about 2,000 points
+  at most 100,000. Hard negatives are now used from about 2,000 points
   instead of only above 200,000, which improves neighbor preservation and
-  reduces tearing on mid-sized datasets. Layouts of datasets above about
-  1.33 million points are unchanged. The parameter also accepts an absolute
-  count (int) or a fraction of the data (a float in (0, 1]; ``1.0`` switches
-  hard negatives off). This affects only the new pipeline
+  reduces tearing on mid-sized datasets. The parameter also accepts an
+  absolute count (int) or a fraction of the data (a float in (0, 1]; ``1.0``
+  switches hard negatives off). This affects only the new pipeline
   (``compatibility_layout=False``); the compatibility layout and DensMAP are
   unchanged.
+* The new pipeline's Adam layout is substantially faster, most of all on
+  large datasets, and uses less memory. On an Apple M2 Max the layout is
+  about 1.6x faster at 70,000 points, 2x at 700,000 and 4-6x at 2-7 million;
+  on a 2-socket, 32-core Intel Xeon it is about 1.9x faster at 2 million
+  points and 2.7x at 7 million, where the memory it adds drops by about
+  2 GB. Vertices are renumbered from the graph for memory locality, the
+  sampling schedule is computed rather than stored, memory reads are
+  prefetched, and the per-epoch projection that orders hard negatives is
+  computed and sorted in parallel without calling BLAS.
+* Recursive initialization is faster: its coarse layouts run their whole
+  epoch loop in compiled code, the anchor PCA avoids threaded BLAS calls
+  when an OpenBLAS, MKL or BLIS pool would keep spinning, and coarse levels
+  no longer cap the thread count. Together with the layout changes, full
+  fits from precomputed nearest neighbors are 1.5-2.2x faster on the Intel
+  machine (70,000 to 7 million points).
+* Negative samples are now spread evenly over each point's window (they
+  used to cluster in a small part of it), so layouts of the new pipeline
+  differ slightly from earlier versions: with the window default above,
+  neighbor preservation and label accuracy are at least as high; tearing
+  is similar on most datasets, up to about 10% higher on some mid-sized
+  ones, and lower on millions of points.
+* With ``compatibility_layout=False``, ``smooth_knn_dist`` finds each
+  point's bandwidth with a safeguarded Newton iteration instead of a binary
+  search. It needs about a third as many iterations, so this step runs
+  1.3-1.7x faster, and the bandwidths agree with the old method to within
+  its convergence tolerance. The compatibility layout still uses the
+  original binary search, so its results are unchanged.
 
 What's new in 0.6
 -----------------

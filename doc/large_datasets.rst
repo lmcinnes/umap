@@ -580,10 +580,10 @@ the repulsion of hard negatives down to keep the overall balance of
 forces, adapting the scale during the first half of the optimization.
 
 By default (``negative_selection_range="auto"``) the window holds 15% of
-the dataset, at least 1,000 and at most 200,000 points. Below about
+the dataset, at least 1,000 and at most 100,000 points. Below about
 2,000 points it would cover more than half of the data, so hard negative
 sampling is switched off there. On this dataset the window is the
-200,000-point ceiling. To see what hard negatives do we can compare
+100,000-point ceiling. To see what hard negatives do we can compare
 against setting ``negative_selection_range=1.0``, a window of the whole
 dataset, which switches them off:
 

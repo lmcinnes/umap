@@ -44,7 +44,11 @@ from umap.utils import (
 )
 from umap.spectral import spectral_layout, tswspectral_layout
 from umap.layouts import (
+    VERTEX_ORDER_MIN_SIZE,
+    _atomic_fetch_add_at,
+    hierarchy_vertex_order,
     optimize_layout_euclidean,
+    rcm_vertex_order,
     optimize_layout_generic,
     optimize_layout_inverse,
     resolve_negative_selection_range,
@@ -350,45 +354,7 @@ def raise_disconnected_warning(
     fastmath=FASTMATH_FLAGS,
     cache=True,
 )
-def smooth_knn_dist(distances, k, n_iter=64, local_connectivity=1.0, bandwidth=1.0):
-    """Compute a continuous version of the distance to the kth nearest
-    neighbor. That is, this is similar to knn-distance but allows continuous
-    k values rather than requiring an integral k. In essence we are simply
-    computing the distance such that the cardinality of fuzzy set we generate
-    is k.
-
-    Parameters
-    ----------
-    distances: array of shape (n_samples, n_neighbors)
-        Distances to nearest neighbors for each sample. Each row should be a
-        sorted list of distances to a given samples nearest neighbors.
-
-    k: float
-        The number of nearest neighbors to approximate for.
-
-    n_iter: int (optional, default 64)
-        We need to binary search for the correct distance value. This is the
-        max number of iterations to use in such a search.
-
-    local_connectivity: int (optional, default 1)
-        The local connectivity required -- i.e. the number of nearest
-        neighbors that should be assumed to be connected at a local level.
-        The higher this value the more connected the manifold becomes
-        locally. In practice this should be not more than the local intrinsic
-        dimension of the manifold.
-
-    bandwidth: float (optional, default 1)
-        The target bandwidth of the kernel, larger values will produce
-        larger return values.
-
-    Returns
-    -------
-    knn_dist: array of shape (n_samples,)
-        The distance to kth nearest neighbor, as suitably approximated.
-
-    nn_dist: array of shape (n_samples,)
-        The distance to the 1st nearest neighbor for each point.
-    """
+def _smooth_knn_dist_bisection(distances, k, n_iter, local_connectivity, bandwidth):
     target = np.log2(k) * bandwidth
     rho = np.zeros(distances.shape[0], dtype=np.float32)
     result = np.zeros(distances.shape[0], dtype=np.float32)
@@ -463,6 +429,172 @@ def smooth_knn_dist(distances, k, n_iter=64, local_connectivity=1.0, bandwidth=1
                 result[i] = MIN_K_DIST_SCALE * mean_distances
 
     return result, rho
+
+
+@numba.njit(
+    locals={
+        "psum": numba.types.float32,
+        "lo": numba.types.float32,
+        "mid": numba.types.float32,
+        "hi": numba.types.float32,
+    },
+    parallel=True,
+    fastmath=FASTMATH_FLAGS,
+    cache=True,
+)
+def _smooth_knn_dist_newton(distances, k, n_iter, local_connectivity, bandwidth):
+    target = np.log2(k) * bandwidth
+    rho = np.zeros(distances.shape[0], dtype=np.float32)
+    result = np.zeros(distances.shape[0], dtype=np.float32)
+
+    # Neighbours pruned by disconnection_distance (or inf entries of a
+    # precomputed distance matrix) arrive here as inf. They must be excluded
+    # from rho and from the MIN_K_DIST_SCALE floor: the mean of a row that
+    # contains inf is inf, which made sigma inf for every point with a pruned
+    # neighbour and gave all of its remaining edges membership strength 1.0.
+    flat_distances = distances.ravel()
+    finite_distances = flat_distances[np.isfinite(flat_distances)]
+    if finite_distances.shape[0] > 0:
+        mean_distances = np.mean(finite_distances)
+    else:
+        mean_distances = 0.0
+
+    for i in numba.prange(distances.shape[0]):
+        lo = 0.0
+        hi = NPY_FLOATMAX
+        mid = 1.0
+
+        # TODO: This is very inefficient, but will do for now. FIXME
+        ith_distances = distances[i]
+        finite_ith_distances = ith_distances[np.isfinite(ith_distances)]
+        non_zero_dists = finite_ith_distances[finite_ith_distances > 0.0]
+        if non_zero_dists.shape[0] >= local_connectivity:
+            index = int(np.floor(local_connectivity))
+            interpolation = local_connectivity - index
+            if index > 0:
+                rho[i] = non_zero_dists[index - 1]
+                if interpolation > SMOOTH_K_TOLERANCE:
+                    rho[i] += interpolation * (
+                        non_zero_dists[index] - non_zero_dists[index - 1]
+                    )
+            else:
+                rho[i] = interpolation * non_zero_dists[0]
+        elif non_zero_dists.shape[0] > 0:
+            rho[i] = np.max(non_zero_dists)
+
+        # Safeguarded Newton iteration. In terms of beta = 1 / sigma the row
+        # sum f(beta) = sum_j exp(-beta * d_j) is convex and decreasing, so
+        # Newton steps in beta converge quickly and monotonically once below
+        # the root. The [lo, hi] bisection bracket on sigma is maintained and
+        # used as a fallback whenever a Newton step leaves it.
+        for n in range(n_iter):
+
+            psum = 0.0
+            dpsum = 0.0  # -df/dbeta = sum_j d_j * exp(-beta * d_j)
+            for j in range(1, distances.shape[1]):
+                d = distances[i, j] - rho[i]
+                if d > 0:
+                    w = np.exp(-(d / mid))
+                    psum += w
+                    # Skip w == 0 so inf distances don't produce inf * 0
+                    if w > 0.0:
+                        dpsum += d * w
+                else:
+                    psum += 1.0
+
+            if np.fabs(psum - target) < SMOOTH_K_TOLERANCE:
+                break
+
+            if psum > target:
+                hi = mid
+            else:
+                lo = mid
+
+            candidate = -1.0
+            if dpsum > 0.0:
+                beta = 1.0 / mid + (psum - target) / dpsum
+                if beta > 0.0:
+                    candidate = 1.0 / beta
+
+            if lo < candidate < hi:
+                mid = candidate
+            elif hi >= NPY_FLOATMAX:
+                mid *= 2
+            else:
+                mid = (lo + hi) / 2.0
+
+        result[i] = mid
+
+        # TODO: This is very inefficient, but will do for now. FIXME
+        if rho[i] > 0.0:
+            mean_ith_distances = np.mean(finite_ith_distances)
+            if result[i] < MIN_K_DIST_SCALE * mean_ith_distances:
+                result[i] = MIN_K_DIST_SCALE * mean_ith_distances
+        else:
+            if result[i] < MIN_K_DIST_SCALE * mean_distances:
+                result[i] = MIN_K_DIST_SCALE * mean_distances
+
+    return result, rho
+
+
+def smooth_knn_dist(
+    distances,
+    k,
+    n_iter=64,
+    local_connectivity=1.0,
+    bandwidth=1.0,
+    compatibility_layout=True,
+):
+    """Compute a continuous version of the distance to the kth nearest
+    neighbor. That is, this is similar to knn-distance but allows continuous
+    k values rather than requiring an integral k. In essence we are simply
+    computing the distance such that the cardinality of fuzzy set we generate
+    is k.
+
+    Parameters
+    ----------
+    distances: array of shape (n_samples, n_neighbors)
+        Distances to nearest neighbors for each sample. Each row should be a
+        sorted list of distances to a given samples nearest neighbors.
+
+    k: float
+        The number of nearest neighbors to approximate for.
+
+    n_iter: int (optional, default 64)
+        The maximum number of iterations to use in the search for the
+        correct distance value.
+
+    local_connectivity: int (optional, default 1)
+        The local connectivity required -- i.e. the number of nearest
+        neighbors that should be assumed to be connected at a local level.
+        The higher this value the more connected the manifold becomes
+        locally. In practice this should be not more than the local intrinsic
+        dimension of the manifold.
+
+    bandwidth: float (optional, default 1)
+        The target bandwidth of the kernel, larger values will produce
+        larger return values.
+
+    compatibility_layout: bool (optional, default True)
+        Whether to reproduce umap-learn 0.5.x exactly by using the original
+        bisection search. ``False`` uses a safeguarded Newton iteration that
+        converges in far fewer iterations to the same tolerance.
+
+    Returns
+    -------
+    knn_dist: array of shape (n_samples,)
+        The distance to kth nearest neighbor, as suitably approximated.
+
+    nn_dist: array of shape (n_samples,)
+        The distance to the 1st nearest neighbor for each point.
+    """
+    if compatibility_layout:
+        kernel = _smooth_knn_dist_bisection
+    else:
+        kernel = _smooth_knn_dist_newton
+    return kernel(
+        distances, k, int(n_iter), float(local_connectivity), float(bandwidth)
+    )
 
 
 def _rinnd_eligibility(X, n_neighbors, metric, metric_kwds, compatibility_layout):
@@ -943,37 +1075,190 @@ def _fuzzy_set_operation_fill(
     return result_indices, result_data
 
 
+@numba.njit(inline="always")
+def _sort_csr_segment(indices, data, start, end):
+    """Sort indices[start:end] ascending, carrying data along."""
+    if end - start <= 32:
+        for i in range(start + 1, end):
+            column = indices[i]
+            value = data[i]
+            j = i - 1
+            while j >= start and indices[j] > column:
+                indices[j + 1] = indices[j]
+                data[j + 1] = data[j]
+                j -= 1
+            indices[j + 1] = column
+            data[j + 1] = value
+    else:
+        order = np.argsort(indices[start:end], kind="mergesort")
+        sorted_indices = indices[start:end][order]
+        sorted_data = data[start:end][order]
+        indices[start:end] = sorted_indices
+        data[start:end] = sorted_data
+
+
+@numba.njit(cache=True)
+def _exclusive_cumsum(counts):
+    offsets = np.empty(counts.shape[0] + 1, dtype=np.int64)
+    offsets[0] = 0
+    for i in range(counts.shape[0]):
+        offsets[i + 1] = offsets[i] + counts[i]
+    return offsets
+
+
+@numba.njit(parallel=True, cache=True)
+def _canonical_csr(indptr, indices, data):
+    """Rows sorted by column, duplicates summed, zeros dropped.
+
+    The same result as scipy's ``sum_duplicates()`` then ``eliminate_zeros()``,
+    computed in parallel over rows.
+    """
+    n_rows = indptr.shape[0] - 1
+    work_indices = indices.astype(np.int32)
+    work_data = data.copy()
+    counts = np.zeros(n_rows, dtype=np.int64)
+    for row in numba.prange(n_rows):
+        start = indptr[row]
+        end = indptr[row + 1]
+        _sort_csr_segment(work_indices, work_data, start, end)
+        output = start
+        position = start
+        while position < end:
+            column = work_indices[position]
+            value = work_data[position]
+            position += 1
+            while position < end and work_indices[position] == column:
+                value += work_data[position]
+                position += 1
+            if value != 0:
+                work_indices[output] = column
+                work_data[output] = value
+                output += 1
+        counts[row] = output - start
+    result_indptr = _exclusive_cumsum(counts)
+    result_indices = np.empty(result_indptr[n_rows], dtype=np.int32)
+    result_data = np.empty(result_indptr[n_rows], dtype=data.dtype)
+    for row in numba.prange(n_rows):
+        source = indptr[row]
+        target = result_indptr[row]
+        for offset in range(counts[row]):
+            result_indices[target + offset] = work_indices[source + offset]
+            result_data[target + offset] = work_data[source + offset]
+    return result_indptr, result_indices, result_data
+
+
+@numba.njit(parallel=True, cache=True)
+def _csr_transpose(indptr, indices, data, n_columns):
+    """Transpose of a CSR matrix, as CSR with sorted rows, in parallel.
+
+    Entries are scattered into their columns with atomic cursors and each
+    column is then sorted, so the result does not depend on thread timing.
+    """
+    n_rows = indptr.shape[0] - 1
+    counts = np.zeros(n_columns, dtype=np.int64)
+    for row in numba.prange(n_rows):
+        for position in range(indptr[row], indptr[row + 1]):
+            _atomic_fetch_add_at(counts, indices[position], 1)
+    result_indptr = _exclusive_cumsum(counts)
+    cursors = result_indptr[:n_columns].copy()
+    result_indices = np.empty(result_indptr[n_columns], dtype=np.int32)
+    result_data = np.empty(result_indptr[n_columns], dtype=data.dtype)
+    for row in numba.prange(n_rows):
+        for position in range(indptr[row], indptr[row + 1]):
+            target = _atomic_fetch_add_at(cursors, indices[position], 1)
+            result_indices[target] = row
+            result_data[target] = data[position]
+    for column in numba.prange(n_columns):
+        _sort_csr_segment(
+            result_indices, result_data, result_indptr[column], result_indptr[column + 1]
+        )
+    return result_indptr, result_indices, result_data
+
+
+@numba.njit(parallel=True, cache=True)
+def _count_zeros(values):
+    zeros = 0
+    for i in numba.prange(values.shape[0]):
+        if values[i] == 0:
+            zeros += 1
+    return zeros
+
+
 def _fuzzy_set_operation(graph, set_op_mix_ratio):
     graph = graph.tocsr()
-    graph.sum_duplicates()
-    graph.eliminate_zeros()
-    graph.sort_indices()
-    transpose = graph.transpose().tocsr()
+    n_rows, n_columns = graph.shape
+    # Parallel equivalents of sum_duplicates, eliminate_zeros, sort_indices
+    # and transpose().tocsr(), which are single-threaded in scipy.
+    indptr, indices, data = _canonical_csr(
+        graph.indptr.astype(np.int64), graph.indices, graph.data
+    )
+    transpose_indptr, transpose_indices, transpose_data = _csr_transpose(
+        indptr, indices, data, n_columns
+    )
     row_counts = _fuzzy_set_operation_counts(
-        graph.indptr,
-        graph.indices,
-        transpose.indptr,
-        transpose.indices,
+        indptr,
+        indices,
+        transpose_indptr,
+        transpose_indices,
         set_op_mix_ratio,
     )
-    result_indptr = np.empty(graph.shape[0] + 1, dtype=np.int64)
-    result_indptr[0] = 0
-    np.cumsum(row_counts, out=result_indptr[1:])
+    result_indptr = _exclusive_cumsum(row_counts)
     result_indices, result_data = _fuzzy_set_operation_fill(
-        graph.indptr,
-        graph.indices,
-        graph.data,
-        transpose.indptr,
-        transpose.indices,
-        transpose.data,
+        indptr,
+        indices,
+        data,
+        transpose_indptr,
+        transpose_indices,
+        transpose_data,
         result_indptr,
         set_op_mix_ratio,
     )
     result = scipy.sparse.csr_matrix(
         (result_data, result_indices, result_indptr), shape=graph.shape
     )
-    result.eliminate_zeros()
+    if _count_zeros(result.data) > 0:
+        result.eliminate_zeros()
     return result
+
+
+@numba.njit(parallel=True, cache=True)
+def _all_rows_finite(X):
+    """Whether every value of a 2-D array is finite, checked in parallel.
+
+    Each row is summed in float64, so a row with a NaN or infinity reports
+    non-finite; a false alarm (a finite row whose sum overflows) only sends
+    the caller to the exact check.
+    """
+    bad_rows = 0
+    for row in numba.prange(X.shape[0]):
+        total = 0.0
+        for column in range(X.shape[1]):
+            total += X[row, column]
+        if not np.isfinite(total):
+            bad_rows += 1
+    return bad_rows == 0
+
+
+def _check_float32_input(X, ensure_all_finite):
+    """``check_array`` for float32 input, with a parallel finite check.
+
+    scikit-learn's finite check is a single-threaded pass over the whole
+    array. Dense input is converted without it and then checked in parallel;
+    only if that check fails (or the input is sparse) does scikit-learn's own
+    check run, so error messages are unchanged.
+    """
+    X = check_array(
+        X, dtype=np.float32, accept_sparse="csr", order="C", ensure_all_finite=False
+    )
+    if ensure_all_finite and (scipy.sparse.issparse(X) or not _all_rows_finite(X)):
+        X = check_array(
+            X,
+            dtype=np.float32,
+            accept_sparse="csr",
+            order="C",
+            ensure_all_finite=ensure_all_finite,
+        )
+    return X
 
 
 def fuzzy_simplicial_set(
@@ -1157,6 +1442,7 @@ def fuzzy_simplicial_set(
         knn_dists,
         float(n_neighbors),
         local_connectivity=float(local_connectivity),
+        compatibility_layout=compatibility_layout,
     )
 
     rows, cols, vals, dists = compute_membership_strengths(
@@ -1932,6 +2218,7 @@ def simplicial_set_embedding(
 
     graph.eliminate_zeros()
 
+    vertex_hierarchy = None
     if isinstance(init, str) and init == "random":
         embedding = random_state.uniform(
             low=-10.0, high=10.0, size=(graph.shape[0], n_components)
@@ -1990,6 +2277,8 @@ def simplicial_set_embedding(
         )
     elif isinstance(init, str) and init == "recursive":
         # Use label propagation initialization
+        if not compatibility_layout and not densmap:
+            vertex_hierarchy = []
         embedding = recursive_init(
             graph.tocsr() if compatibility_layout else graph,
             data,
@@ -2001,6 +2290,7 @@ def simplicial_set_embedding(
             coarsening_ratio=recursive_coarsening_ratio,
             coarse_layout_weights=coarse_layout_weights,
             coarsen_on_layout_weights=coarsen_on_layout_weights,
+            _hierarchy=vertex_hierarchy,
             **_validate_recursive_init_kwds(recursive_init_kwds),
         )
     else:
@@ -2115,6 +2405,17 @@ def simplicial_set_embedding(
         else:
             if verbose:
                 print(ts() + f" Using {optimizer} layout optimizer")
+            # Renumber vertices so the attractive gathers stay local (see
+            # umap.layouts.VERTEX_ORDER_MIN_SIZE): from the recursive init's
+            # coarsening hierarchy when there is one, else by reverse
+            # Cuthill-McKee on the layout graph.
+            vertex_order = None
+            if not densmap and graph.shape[0] >= VERTEX_ORDER_MIN_SIZE:
+                if vertex_hierarchy:
+                    vertex_order = hierarchy_vertex_order(vertex_hierarchy)
+                else:
+                    vertex_order = rcm_vertex_order(graph.indptr, graph.indices)
+            vertex_hierarchy = None
             embedding = optimize_layout_euclidean(
                 embedding,
                 embedding,
@@ -2149,7 +2450,8 @@ def simplicial_set_embedding(
                 exclude_graph_neighbors=exclude_graph_neighbors,
                 negative_sample_scale_adaptation_samples=negative_sample_scale_adaptation_samples,
                 densmap=densmap,
-                _enable_l9=True,
+                _enable_radial_tables=True,
+                _vertex_order=vertex_order,
             )
 
     else:
@@ -3716,13 +4018,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 X, dtype=np.uint8, order="C", ensure_all_finite=ensure_all_finite
             )
         else:
-            X = check_array(
-                X,
-                dtype=np.float32,
-                accept_sparse="csr",
-                order="C",
-                ensure_all_finite=ensure_all_finite,
-            )
+            X = _check_float32_input(X, ensure_all_finite)
             if scipy.sparse.issparse(X):
                 # The sparse code expects a csr_matrix, not a csr_array
                 X = scipy.sparse.csr_matrix(X)
@@ -4434,13 +4730,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 X, dtype=np.uint8, order="C", ensure_all_finite=ensure_all_finite
             )
         else:
-            X = check_array(
-                X,
-                dtype=np.float32,
-                accept_sparse="csr",
-                order="C",
-                ensure_all_finite=ensure_all_finite,
-            )
+            X = _check_float32_input(X, ensure_all_finite)
             if scipy.sparse.issparse(X):
                 # The sparse code expects a csr_matrix, not a csr_array
                 X = scipy.sparse.csr_matrix(X)
@@ -4621,6 +4911,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             dists,
             float(self._n_neighbors),
             local_connectivity=float(adjusted_local_connectivity),
+            compatibility_layout=self._compatibility_layout,
         )
 
         rows, cols, vals, dists = compute_membership_strengths(
@@ -5015,13 +5306,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 X, dtype=np.uint8, order="C", ensure_all_finite=ensure_all_finite
             )
         else:
-            X = check_array(
-                X,
-                dtype=np.float32,
-                accept_sparse="csr",
-                order="C",
-                ensure_all_finite=ensure_all_finite,
-            )
+            X = _check_float32_input(X, ensure_all_finite)
             if scipy.sparse.issparse(X):
                 # The sparse code expects a csr_matrix, not a csr_array
                 X = scipy.sparse.csr_matrix(X)
