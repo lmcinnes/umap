@@ -1867,9 +1867,12 @@ def compute_densities(
         k = col[i]
 
         idx = np.searchsorted(dist_indices[dist_indptr[j] : dist_indptr[j + 1]], k)
+        idx += dist_indptr[j]
+        # A zero distance (between duplicate rows) is not stored in the sparse
+        # distance graph, so searchsorted can land on another neighbour.
         D = (
-            dist_vals[dist_indptr[j] + idx]
-            if idx < (dist_indptr[j + 1] - dist_indptr[j])
+            dist_vals[idx]
+            if idx < dist_indptr[j + 1] and dist_indices[idx] == k
             else 0.0
         )
         D = D * D  # match sq-Euclidean used for embedding
