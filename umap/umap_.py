@@ -1881,9 +1881,17 @@ def compute_densities(
         mu_sum[k] += mu
 
     epsilon = 1e-8
-    ro = np.log(epsilon + (ro / mu_sum)).astype(np.float32)
+    connected = mu_sum > 0
+    ro[connected] = np.log(epsilon + (ro[connected] / mu_sum[connected]))
+    ro[~connected] = np.nan
 
     return mu_sum, ro
+
+
+def _log_weighted_radii(radius_sum, membership_sum):
+    radius = np.full_like(radius_sum, np.nan)
+    np.divide(radius_sum, membership_sum, out=radius, where=membership_sum > 0)
+    return np.log(1e-8 + radius)
 
 
 @numba.njit()
@@ -2332,8 +2340,7 @@ def simplicial_set_embedding(
                 ro,
                 mu_sum,
             )
-            epsilon = 1e-8
-            ro = np.log(epsilon + (ro / mu_sum))
+            ro = _log_weighted_radii(ro, mu_sum)
         else:
             coo_graph = graph.tocoo()
             dists = densmap_kwds["graph_dists"].tocsr()
@@ -2349,7 +2356,15 @@ def simplicial_set_embedding(
             )
 
         if densmap:
-            R = (ro - np.mean(ro)) / np.std(ro)
+            connected = mu_sum > 0
+            connected_radii = ro if np.all(connected) else ro[connected]
+            R = np.zeros_like(ro)
+            if connected_radii.size > 1:
+                radius_std = np.std(connected_radii)
+                if radius_std > 0:
+                    R[connected] = (
+                        connected_radii - np.mean(connected_radii)
+                    ) / radius_std
             # For modern kernels ``graph`` is CSR, so these weights use the
             # same entry order as kernel traversal.
             densmap_kwds["mu"] = graph.data
@@ -2570,8 +2585,7 @@ def simplicial_set_embedding(
                 re,
                 mu_sum,
             )
-            epsilon = 1e-8
-            re = np.log(epsilon + (re / mu_sum))
+            re = _log_weighted_radii(re, mu_sum)
         else:
             emb_dists = emb_dists.tocsr()
             emb_dists.sort_indices()
