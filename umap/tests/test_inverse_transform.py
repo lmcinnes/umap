@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from sklearn.datasets import make_blobs
+from sklearn.datasets import load_digits, make_blobs
 
 from umap import UMAP
 
@@ -42,3 +42,27 @@ def test_inverse_transform_rejects_wrong_embedding_dimension(inverse_model):
 
     with pytest.raises(ValueError, match="same number of dimensions"):
         inverse_model.inverse_transform(query)
+
+
+def test_inverse_transform_with_unique_matches_deduplicated_fit():
+    # With unique=True the sigmas and rhos belong to the deduplicated rows,
+    # while embedding_ and _raw_data keep every input row, so indexing one with
+    # the other read past the end of the sigmas and gave NaN or garbage.
+    data = load_digits().data[:400].astype(np.float32)
+    data = np.vstack([data, data[:200]])
+    unique_model = UMAP(
+        n_epochs=30, random_state=42, transform_seed=42, unique=True
+    ).fit(data)
+    unique_index = np.unique(unique_model._unique_inverse_, return_index=True)[1]
+    dedup_model = UMAP(n_epochs=30, random_state=42, transform_seed=42).fit(
+        data[unique_index]
+    )
+    np.testing.assert_array_equal(
+        unique_model.embedding_[unique_index], dedup_model.embedding_
+    )
+
+    query = dedup_model.embedding_[:10]
+    result = unique_model.inverse_transform(query)
+
+    assert np.isfinite(result).all()
+    np.testing.assert_allclose(result, dedup_model.inverse_transform(query))

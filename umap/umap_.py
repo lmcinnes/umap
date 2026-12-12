@@ -5135,9 +5135,21 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         random_state = check_random_state(self.transform_seed)
         rng_state = random_state.randint(INT32_MIN, INT32_MAX, 3).astype(np.int64)
 
+        # With unique=True the graph, sigmas and rhos are those of the
+        # deduplicated rows, while embedding_ and _raw_data keep every input
+        # row. Work on the deduplicated rows so that all of them line up.
+        fit_embedding = self.embedding_
+        fit_data = self._raw_data
+        if getattr(self, "_data_was_uniqued", False):
+            unique_index = np.unique(
+                np.ravel(self._unique_inverse_), return_index=True
+            )[1]
+            fit_embedding = fit_embedding[unique_index]
+            fit_data = fit_data[unique_index]
+
         # build Delaunay complex (Does this not assume a roughly euclidean output metric)?
         deltri = scipy.spatial.Delaunay(
-            self.embedding_, incremental=True, qhull_options="QJ"
+            fit_embedding, incremental=True, qhull_options="QJ"
         )
         simplex_indices = deltri.find_simplex(X)
         outside_hull = simplex_indices < 0
@@ -5150,7 +5162,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             # simplices array with that value silently selected an unrelated
             # final simplex. Use the nearest embedded vertex as a deterministic
             # extrapolation seed instead.
-            embedding = self.embedding_.astype(np.float32, copy=False)
+            embedding = fit_embedding.astype(np.float32, copy=False)
             for query_index in np.flatnonzero(outside_hull):
                 displacement = embedding - X[query_index]
                 start_vertices[query_index] = np.argmin(
@@ -5160,7 +5172,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 f"{np.sum(outside_hull)} inverse-transform point(s) lie outside "
                 "the embedding convex hull; using nearest-vertex extrapolation."
             )
-        n_embed = self.embedding_.shape[0]
+        n_embed = fit_embedding.shape[0]
         simplices = deltri.simplices
         k = simplices.shape[1]
         n_s = simplices.shape[0]
@@ -5177,7 +5189,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             shape=(n_embed, n_embed),
         )
 
-        min_vertices = min(self._raw_data.shape[-1], self._raw_data.shape[0])
+        min_vertices = min(fit_data.shape[-1], fit_data.shape[0])
 
         neighborhood = [
             breadth_first_search(adjmat, vertex, min_vertices=min_vertices)
@@ -5207,7 +5219,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         distances = [
             np.array(
                 [
-                    dist_only_func(X[i], self.embedding_[nb], *dist_args)
+                    dist_only_func(X[i], fit_embedding[nb], *dist_args)
                     for nb in neighborhood[i]
                 ]
             )
@@ -5234,7 +5246,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         # compute 1-skeleton
         # convert 1-skeleton into coo_matrix adjacency matrix
         graph = scipy.sparse.coo_matrix(
-            (weights, (rows, cols)), shape=(X.shape[0], self._raw_data.shape[0])
+            (weights, (rows, cols)), shape=(X.shape[0], fit_data.shape[0])
         )
 
         # That lets us do fancy unpacking by reshaping the csr matrix indices
@@ -5243,7 +5255,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         csr_graph = normalize(graph.tocsr(), norm="l1")
         inds = csr_graph.indices.reshape(X.shape[0], min_vertices)
         weights = csr_graph.data.reshape(X.shape[0], min_vertices)
-        inv_transformed_points = init_transform(inds, weights, self._raw_data)
+        inv_transformed_points = init_transform(inds, weights, fit_data)
 
         if self.n_epochs is None:
             # For smaller datasets we can use more epochs
@@ -5267,7 +5279,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
 
         inv_transformed_points = optimize_layout_inverse(
             inv_transformed_points,
-            self._raw_data,
+            fit_data,
             head,
             tail,
             weight,
