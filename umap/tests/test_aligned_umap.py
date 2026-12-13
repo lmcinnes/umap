@@ -265,3 +265,42 @@ def test_aligned_default_warns_once(aligned_iris, aligned_iris_relations):
             data, relations=aligned_iris_relations
         )
     assert sum(issubclass(w.category, FutureWarning) for w in record) == 1
+
+
+def test_expand_relations_n_samples_pads_unrelated_rows():
+    result = expand_relations(_EXPAND_RELATIONS_INPUT, window_size=3, n_samples=6)
+    assert result.shape == (4, 7, 6)
+    np.testing.assert_array_equal(result[:, :, :4], _EXPAND_RELATIONS_WS3)
+    assert np.all(result[:, :, 4:] == -1)
+
+
+@pytest.fixture
+def bounds_checked_aligned_layout(monkeypatch):
+    # numba skips bounds checks by default, so an out-of-range read of the
+    # relations array returns garbage (or segfaults) instead of raising.
+    import numba
+    from umap import layouts
+
+    kernel = numba.njit(
+        layouts._optimize_layout_aligned_euclidean_single_epoch, boundscheck=True
+    )
+    monkeypatch.setattr(layouts, "_ALIGNED_EPOCH_FNS", {True: kernel, False: kernel})
+
+
+def test_aligned_slices_larger_than_relations(bounds_checked_aligned_layout):
+    # Slices that share only their first rows (#839): the relation dicts only
+    # cover indices < 20, but every slice has 150 rows.
+    rng = np.random.RandomState(0)
+    shared = rng.normal(size=(20, 5))
+    slices = [np.vstack([shared, rng.normal(size=(130, 5))]) for _ in range(3)]
+    relations = [{i: i for i in range(20)} for _ in range(2)]
+
+    model = AlignedUMAP(
+        n_neighbors=10, n_epochs=10, random_state=42, compatibility_layout=True
+    ).fit(slices[:2], relations=relations[:1])
+    model.update(slices[2], relations=relations[1])
+
+    assert len(model.embeddings_) == 3
+    for embedding in model.embeddings_:
+        assert embedding.shape == (150, 2)
+        assert np.all(np.isfinite(embedding))

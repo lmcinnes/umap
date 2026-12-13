@@ -75,7 +75,7 @@ def procrustes_align(embedding_base, embedding_to_align, anchors):
     return embedding_to_align @ R
 
 
-def expand_relations(relation_dicts, window_size=3):
+def expand_relations(relation_dicts, window_size=3, n_samples=None):
     max_n_samples = (
         max(
             [max(d.keys()) for d in relation_dicts]
@@ -83,6 +83,10 @@ def expand_relations(relation_dicts, window_size=3):
         )
         + 1
     )
+    # The layout indexes relations by vertex for every row of every slice, so
+    # the array must also cover rows past the largest related index.
+    if n_samples is not None:
+        max_n_samples = max(max_n_samples, n_samples)
     result = np.full(
         (len(relation_dicts) + 1, 2 * window_size + 1, max_n_samples),
         -1,
@@ -523,7 +527,11 @@ target_weight, transform_seed, force_approximation_algorithm, verbose, unique:
         ]
 
         window_size = fit_params.get("window_size", self.alignment_window_size)
-        relations = expand_relations(self.dict_relations_, window_size)
+        relations = expand_relations(
+            self.dict_relations_,
+            window_size,
+            n_samples=max(mapper.graph_.shape[0] for mapper in self.mappers_),
+        )
 
         indptr_list = numba.typed.List.empty_list(numba.types.int32[::1])
         indices_list = numba.typed.List.empty_list(numba.types.int32[::1])
@@ -686,7 +694,11 @@ target_weight, transform_seed, force_approximation_algorithm, verbose, unique:
         self.dict_relations_ += [new_dict_relations]
 
         window_size = fit_params.get("window_size", self.alignment_window_size)
-        new_relations = expand_relations(self.dict_relations_, window_size)
+        new_relations = expand_relations(
+            self.dict_relations_,
+            window_size,
+            n_samples=max(mapper.graph_.shape[0] for mapper in self.mappers_),
+        )
 
         indptr_list = numba.typed.List.empty_list(numba.types.int32[::1])
         indices_list = numba.typed.List.empty_list(numba.types.int32[::1])
