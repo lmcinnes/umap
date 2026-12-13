@@ -220,14 +220,17 @@ def average_nn_distance(dist_matrix):
     """
     row_idx, col_idx, val = scipy.sparse.find(dist_matrix)
 
-    # Count/sum is done per row
-    count_non_zero_elems = np.bincount(row_idx)
-    sum_non_zero_elems = np.bincount(row_idx, weights=val)
+    # Count/sum is done per row. minlength keeps one entry per row, so rows
+    # with no neighbours at the end of the matrix come out as NaN instead of
+    # shortening the returned array.
+    n_samples = dist_matrix.shape[0]
+    count_non_zero_elems = np.bincount(row_idx, minlength=n_samples)
+    sum_non_zero_elems = np.bincount(row_idx, weights=val, minlength=n_samples)
     averages = sum_non_zero_elems / count_non_zero_elems
 
     if any(np.isnan(averages)):
         warn(
-            "Embedding contains disconnected vertices which will be ignored."
+            "Embedding contains disconnected vertices which will be ignored. "
             "Use umap.utils.disconnected_vertices() to identify them."
         )
 
