@@ -1032,7 +1032,7 @@ def diagonal_gaussian_energy_grad(x, y):  # pragma: no cover
     )
 
     dist = (m_dist / det + np.log(np.abs(det))) / 2.0 + np.log(2 * np.pi)
-    grad = np.empty(6, dtype=np.float32)
+    grad = np.empty(4, dtype=np.float32)
 
     grad[0] = (2 * sigma_22 * mu_1 - cross_term * mu_2) / (2 * det)
     grad[1] = (2 * sigma_11 * mu_2 - cross_term * mu_1) / (2 * det)
