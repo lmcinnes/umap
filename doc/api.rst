@@ -39,6 +39,12 @@ Recursive initialization
 .. automodule:: umap.label_prop
    :members: recursive_init, label_propagation_init
 
+Initialization scale
+--------------------
+
+.. automodule:: umap.init_balance
+   :members: balance_scale, pressure_over_tension
+
 Spectral initialization
 -----------------------
 

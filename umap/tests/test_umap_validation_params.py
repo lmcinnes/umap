@@ -173,7 +173,7 @@ def test_rescale_embedding_graph_edge_handles_empty_graph():
     assert np.allclose(result, embedding - embedding.mean(axis=0))
 
 
-@pytest.mark.parametrize("method", ["per_axis", "isotropic", "graph_edge"])
+@pytest.mark.parametrize("method", ["balance", "per_axis", "isotropic", "graph_edge"])
 def test_umap_accepts_initialization_rescaling(method):
     u = UMAP(init_rescale=method, init_scale_factor=1.25)
 
