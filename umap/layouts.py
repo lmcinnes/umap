@@ -1475,7 +1475,8 @@ def _optimize_layout_euclidean_densmap_epoch_init_csr(
 
     epsilon = 1e-8
     for i in range(re_sum.shape[0]):
-        re_sum[i] = np.log(epsilon + (re_sum[i] / phi_sum[i]))
+        if phi_sum[i] > 0:
+            re_sum[i] = np.log(epsilon + (re_sum[i] / phi_sum[i]))
 
 
 _nb_optimize_layout_euclidean_single_epoch = numba.njit(
@@ -1521,7 +1522,8 @@ def _optimize_layout_euclidean_densmap_epoch_init(
 
     epsilon = 1e-8
     for i in range(re_sum.size):
-        re_sum[i] = np.log(epsilon + (re_sum[i] / phi_sum[i]))
+        if phi_sum[i] > 0:
+            re_sum[i] = np.log(epsilon + (re_sum[i] / phi_sum[i]))
 
 
 _nb_densmap_epoch_init_compatibility = numba.njit(
@@ -3552,6 +3554,19 @@ def optimize_layout_euclidean(
 
     if densmap_kwds is None:
         densmap_kwds = {}
+    if densmap:
+        density_vertices = densmap_kwds["mu_sum"] > 0
+        n_density_vertices = int(np.count_nonzero(density_vertices))
+        if n_density_vertices == n_vertices:
+            density_vertices = None
+            density_R = dens_R
+        else:
+            density_R = dens_R[density_vertices]
+            if n_density_vertices > 1:
+                # The epoch kernels divide by n_vertices, including isolates.
+                dens_mu_tot *= n_vertices / n_density_vertices
+                if optimizer == "compatibility":
+                    compatibility_state["dens_mu_tot"] = dens_mu_tot
     if tqdm_kwds is None:
         tqdm_kwds = {}
 
@@ -3585,6 +3600,7 @@ def optimize_layout_euclidean(
             damped_start = head_embedding[damped_vertices]
         if (
             densmap
+            and n_density_vertices > 1
             and (densmap_kwds["lambda"] > 0)
             and (((n + 1) / float(n_epochs)) > (1 - densmap_kwds["frac"]))
         ):
@@ -3613,9 +3629,14 @@ def optimize_layout_euclidean(
 
             # dens_var_shift is always set when densmap is enabled (both the
             # compatibility and modern setup branches assign it).
-            dens_re_std = np.sqrt(np.var(dens_re_sum) + dens_var_shift)
-            dens_re_mean = np.mean(dens_re_sum)
-            dens_re_cov = np.dot(dens_re_sum, dens_R) / (n_vertices - 1)
+            density_radii = (
+                dens_re_sum
+                if density_vertices is None
+                else dens_re_sum[density_vertices]
+            )
+            dens_re_std = np.sqrt(np.var(density_radii) + dens_var_shift)
+            dens_re_mean = np.mean(density_radii)
+            dens_re_cov = np.dot(density_radii, density_R) / (n_density_vertices - 1)
             densmap_flag = True
         else:
             dens_re_std = 0

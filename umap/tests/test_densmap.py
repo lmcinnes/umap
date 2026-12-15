@@ -1,4 +1,5 @@
 import numpy as np
+from scipy.sparse import csr_matrix
 from umap import UMAP
 import pytest
 
@@ -99,6 +100,33 @@ def test_densmap_trustworthiness_random_init(nn_data, compatibility_layout):
     assert (
         trust >= 0.75
     ), "Insufficiently trustworthy embedding for" "nn dataset: {}".format(trust)
+
+
+@pytest.mark.parametrize("compatibility_layout", [True, False])
+def test_densmap_ignores_disconnected_vertices(compatibility_layout):
+    data = csr_matrix(
+        np.array([[1, offset, 0] for offset in (0, 0.1, 0.2, 0.3, 0.4)] + [[0, 0, 1]])
+    )
+
+    with pytest.warns(UserWarning, match="fully disconnected 1 vertices"):
+        with np.errstate(invalid="raise", divide="raise"):
+            embedding, radii, _ = UMAP(
+                n_neighbors=3,
+                n_epochs=20,
+                metric="cosine",
+                disconnection_distance=0.7,
+                init="random",
+                random_state=42,
+                n_jobs=1,
+                densmap=True,
+                output_dens=True,
+                compatibility_layout=compatibility_layout,
+            ).fit_transform(data)
+
+    assert np.isfinite(embedding[:-1]).all()
+    assert np.isfinite(radii[:-1]).all()
+    assert np.isnan(embedding[-1]).all()
+    assert np.isnan(radii[-1])
 
 
 def test_densmap_trustworthiness_on_iris(iris):
