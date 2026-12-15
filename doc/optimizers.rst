@@ -376,14 +376,31 @@ provided for experimentation and apply only when
 
 ``init_rescale`` and ``init_scale_factor``
     After initialization, and before optimization, the coordinates are
-    centered and rescaled. ``"isotropic"`` (the default) applies a single
-    multiplier, preserving the initialization's aspect ratio, so that the
-    robust (5th-95th percentile) span reaches a target that grows with the
-    dataset size and ``repulsion_strength``. ``"per_axis"`` gives every
-    coordinate the same robust span, and ``"graph_edge"`` scales so that
-    the weighted median length of the graph's edges equals
-    ``init_scale_factor``. For the other two methods ``init_scale_factor``
-    multiplies the target span.
+    centered and rescaled. ``"balance"`` (the default) applies a single
+    multiplier, preserving the initialization's aspect ratio, chosen so
+    that the layout's attractive and repulsive forces do equal work on the
+    initialization as a whole: at a smaller scale repulsion outweighs
+    attraction, and at a larger scale attraction outweighs repulsion. The
+    scale is computed by :func:`umap.init_balance.balance_scale` from the
+    initialization, the graph and the layout's own settings (``min_dist``,
+    ``spread``, ``repulsion_strength``, ``negative_sample_rate`` and the
+    hard-negative window). ``"isotropic"`` also applies a single
+    multiplier, so that the robust (5th-95th percentile) span reaches a
+    target that depends only on the dataset size and
+    ``repulsion_strength``. ``"per_axis"`` gives every coordinate that
+    robust span, and ``"graph_edge"`` scales so that the weighted median
+    length of the graph's edges equals ``init_scale_factor``. For the
+    other three methods ``init_scale_factor`` multiplies the scale: with
+    ``"balance"``, ``1.0`` starts the layout at its balance scale and
+    ``0.8`` starts it 20% smaller.
+
+    ``"balance"`` models the Euclidean Adam and momentum layouts. With a
+    non-Euclidean ``output_metric``, with DensMAP or with
+    ``optimizer="compatibility"``, and when no balance scale exists (for
+    example with ``repulsion_strength=0``), the ``"isotropic"`` target is
+    used instead. The balance scale is computed from the initialization
+    it is given, so different initializations of the same data start at
+    different sizes.
 
 ``recursive_init_kwds``
     A dictionary of further options for

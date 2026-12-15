@@ -55,6 +55,7 @@ from umap.layouts import (
     validate_optimizer,
 )
 from umap.label_prop import label_propagation_init, recursive_init
+from umap.init_balance import balance_scale
 
 from pynndescent import NNDescent
 from pynndescent.distances import named_distances as pynn_named_distances
@@ -1791,6 +1792,9 @@ def noisy_scale_coords(coords, random_state, max_coord=10.0, noise=0.0001):
     )
 
 
+INIT_RESCALE_METHODS = ("balance", "isotropic", "per_axis", "graph_edge")
+
+
 def _rescale_embedding(
     embedding,
     n_vertices,
@@ -1798,11 +1802,21 @@ def _rescale_embedding(
     method="per_axis",
     scale_factor=1.0,
     graph=None,
+    balance_kwds=None,
+    verbose=False,
 ):
-    """Center and robustly scale an initialization before optimization."""
-    if method not in ("per_axis", "isotropic", "graph_edge"):
+    """Center and robustly scale an initialization before optimization.
+
+    ``method="balance"`` applies one multiplier that puts the initialization at
+    its force-balance scale (:func:`umap.init_balance.balance_scale`), times
+    ``scale_factor``. It needs the pruned layout ``graph`` and, in
+    ``balance_kwds``, the kernel parameters ``a`` and ``b`` with any of that
+    function's negative-sampling settings. An initialization with no balance
+    scale gets the ``'isotropic'`` target span instead.
+    """
+    if method not in INIT_RESCALE_METHODS:
         raise ValueError(
-            "init_rescale must be 'per_axis', 'isotropic', or 'graph_edge'"
+            "init_rescale must be 'balance', 'isotropic', 'per_axis', or 'graph_edge'"
         )
     if not np.isfinite(scale_factor) or scale_factor <= 0.0:
         raise ValueError("init_scale_factor must be finite and greater than zero")
@@ -1824,6 +1838,30 @@ def _rescale_embedding(
             characteristic_spread = 1.0
         result *= np.float32(scale_factor / characteristic_spread)
         return result
+
+    if method == "balance":
+        if graph is None or balance_kwds is None:
+            raise ValueError(
+                "graph and balance_kwds are required when init_rescale='balance'"
+            )
+        found = balance_scale(result, graph, gamma=gamma, prune=False, **balance_kwds)
+        if found["multiplier"] is not None:
+            result *= np.float32(found["multiplier"] * scale_factor)
+            if verbose:
+                print(
+                    ts() + " Initialization rescaled to a span of "
+                    f"{found['span'] * scale_factor:.2f} "
+                    f"({scale_factor:g} x its balance span)"
+                )
+            return result
+        # No balance scale exists (no edges, no repulsion, or an initialization
+        # with no extent): use the target span.
+        if verbose:
+            print(
+                ts() + " Initialization has no balance scale; "
+                "using the 'isotropic' target span"
+            )
+        method = "isotropic"
 
     target_spread = np.log10(n_vertices) * 3.0 * np.log2(gamma + 1.0) * scale_factor
     robust_spread = np.quantile(result, 0.95, axis=0) - np.quantile(
@@ -2000,7 +2038,7 @@ def simplicial_set_embedding(
     recursive_coarsening_ratio=4,
     coarse_layout_weights="transition",
     coarsen_on_layout_weights=True,
-    init_rescale="isotropic",
+    init_rescale="balance",
     init_scale_factor=1.0,
     recursive_init_kwds=None,
 ):
@@ -2115,15 +2153,24 @@ def simplicial_set_embedding(
         Whether deeper recursive levels are coarsened from the selected layout
         weights instead of the fuzzy-union coarsening graph.
 
-    init_rescale: str (optional, default 'isotropic')
-        Robust rescaling applied to the initialization (new pipeline only).
-        ``'per_axis'`` gives every coordinate the same 5th-to-95th percentile
-        span; ``'isotropic'`` applies one multiplier and preserves the
-        initialization's aspect ratio; ``'graph_edge'`` scales so that the
+    init_rescale: str (optional, default 'balance')
+        Rescaling applied to the centered initialization (new pipeline only).
+        ``'balance'`` applies one multiplier, preserving the initialization's
+        aspect ratio, that puts it at the scale where the layout's attractive
+        and repulsive forces do equal work on it (see
+        :mod:`umap.init_balance`). ``'isotropic'`` applies one multiplier so
+        that the 5th-to-95th percentile span reaches a target that depends on
+        the number of points and ``gamma``; ``'per_axis'`` gives every
+        coordinate that span; ``'graph_edge'`` scales so that the
         weighted-median graph-edge length equals ``init_scale_factor``.
+        ``'balance'`` models the Euclidean Adam and momentum layouts: with
+        another output metric, the compatibility optimizer or DensMAP, and
+        when no balance scale exists, ``'isotropic'`` is used instead.
 
     init_scale_factor: float (optional, default 1.0)
-        Multiplier for the target robust span used by ``init_rescale``.
+        Multiplier on the scale chosen by ``init_rescale``: on the balance
+        scale for ``'balance'``, on the target span for ``'isotropic'`` and
+        ``'per_axis'``. For ``'graph_edge'`` it is the target edge length.
 
     recursive_init_kwds: dict or None (optional, default None)
         Advanced keyword arguments forwarded to
@@ -2366,13 +2413,31 @@ def simplicial_set_embedding(
             / (np.max(embedding, 0) - np.min(embedding, 0))
         ).astype(np.float32, order="C")
     else:
+        rescale_method = init_rescale
+        if init_rescale == "balance" and (
+            legacy_optimizer or densmap or not euclidean_output
+        ):
+            # The balance calculation models the Euclidean Adam and momentum
+            # kernels; other layouts keep the target span.
+            rescale_method = "isotropic"
         embedding = _rescale_embedding(
             embedding,
             embedding.shape[0],
             gamma,
-            method=init_rescale,
+            method=rescale_method,
             scale_factor=init_scale_factor,
             graph=graph,
+            balance_kwds=dict(
+                a=a,
+                b=b,
+                negative_sample_rate=negative_sample_rate,
+                negative_selection_range=negative_selection_range,
+                negative_sample_scale=negative_sample_scale,
+                negative_sample_scale_adaptation_samples=(
+                    negative_sample_scale_adaptation_samples
+                ),
+            ),
+            verbose=verbose,
         )
 
     if euclidean_output:
@@ -3096,16 +3161,27 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         Whether subsequent recursive levels are built from the selected coarse
         layout weights instead of the fuzzy-union coarsening graph.
 
-    init_rescale: str (optional, default 'isotropic')
+    init_rescale: str (optional, default 'balance')
         New pipeline only. Rescaling applied after initialization and before
-        layout optimization. ``'isotropic'`` applies one multiplier and
-        preserves the aspect ratio; ``'per_axis'`` gives each coordinate the
-        same robust (5th-95th percentile) span; ``'graph_edge'`` preserves the
-        aspect ratio and scales by the weighted-median graph-edge length.
+        layout optimization. ``'balance'`` applies one multiplier, preserving
+        the aspect ratio, that puts the initialization at the scale where the
+        layout's attractive and repulsive forces do equal work on it; it is
+        computed from the initialization, the graph and the layout's settings
+        (see :mod:`umap.init_balance`). ``'isotropic'`` applies one multiplier
+        so that the robust (5th-95th percentile) span reaches a target that
+        depends only on the number of points and ``repulsion_strength``;
+        ``'per_axis'`` gives each coordinate that span; ``'graph_edge'``
+        preserves the aspect ratio and scales by the weighted-median
+        graph-edge length. ``'balance'`` models the Euclidean Adam and
+        momentum layouts: with another output metric, the compatibility
+        optimizer or DensMAP, and when no balance scale exists (for example
+        with ``repulsion_strength=0``), ``'isotropic'`` is used instead.
 
     init_scale_factor: float (optional, default 1.0)
-        Target-span multiplier for ``'per_axis'`` and ``'isotropic'``. For
-        ``'graph_edge'``, the target weighted-median edge length.
+        Multiplier on the scale chosen by ``init_rescale``: on the balance
+        scale for ``'balance'`` and on the target span for ``'isotropic'`` and
+        ``'per_axis'``. For ``'graph_edge'``, the target weighted-median edge
+        length.
 
     recursive_init_kwds: dict or None (optional, default None)
         Advanced options forwarded to :func:`umap.label_prop.recursive_init`
@@ -3217,7 +3293,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         nearest_neighbor_backend="auto",
         coarse_layout_weights="transition",
         coarsen_on_layout_weights=True,
-        init_rescale="isotropic",
+        init_rescale="balance",
         init_scale_factor=1.0,
         recursive_init_kwds=None,
         umato=False,
@@ -3327,9 +3403,10 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             )
         if not isinstance(self.coarsen_on_layout_weights, (bool, np.bool_)):
             raise ValueError("coarsen_on_layout_weights must be a boolean")
-        if self.init_rescale not in ("per_axis", "isotropic", "graph_edge"):
+        if self.init_rescale not in INIT_RESCALE_METHODS:
             raise ValueError(
-                "init_rescale must be 'per_axis', 'isotropic', or 'graph_edge'"
+                "init_rescale must be 'balance', 'isotropic', 'per_axis', or "
+                "'graph_edge'"
             )
         if (
             isinstance(self.init_scale_factor, (bool, np.bool_))

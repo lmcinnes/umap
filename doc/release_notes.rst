@@ -6,6 +6,19 @@ Some notes on new features in various releases
 Changes since 0.6.0
 -------------------
 
+* ``init_rescale`` gains ``"balance"``, which is now the default. The
+  initialization is scaled to where the layout's attractive and repulsive
+  forces do equal work on it, instead of to a target span that depends only
+  on the number of points and ``repulsion_strength``. The scale is computed
+  from the initialization itself, the graph, ``min_dist`` and ``spread``,
+  ``repulsion_strength``, ``negative_sample_rate`` and the hard-negative
+  window (see :mod:`umap.init_balance`), and ``init_scale_factor``
+  multiplies it. The calculation takes a few milliseconds up to 100,000
+  points and tens of milliseconds at several million. The previous rule
+  remains available as ``init_rescale="isotropic"``, and is still used with
+  a non-Euclidean ``output_metric``, with DensMAP and with
+  ``optimizer="compatibility"``. This affects only the new pipeline
+  (``compatibility_layout=False``).
 * ``negative_selection_range`` now defaults to ``"auto"``, which sizes the
   hard-negative window from the data: 15% of the points, at least 1,000 and
   at most 100,000. Hard negatives are now used from about 2,000 points
