@@ -1,4 +1,5 @@
 import numpy as np
+import scipy.sparse
 from umap import UMAP
 import pytest
 
@@ -163,3 +164,34 @@ def test_output_dens_embedding_radii_match_embedding(iris, compatibility_layout)
     assert np.corrcoef(model.rad_emb_, independent)[0, 1] > 0.7
     # densMAP preserves the original local radii in the embedding.
     assert np.corrcoef(model.rad_orig_, model.rad_emb_)[0, 1] > 0.5
+
+
+@pytest.mark.parametrize("compatibility_layout", [True, False])
+def test_output_dens_original_radii_with_duplicate_rows(nn_data, compatibility_layout):
+    # Edges between duplicate rows have distance 0, which the sparse graph of
+    # edge distances does not store. Their squared distance must count as 0
+    # rather than as the distance of another neighbour.
+    data = np.vstack([nn_data[:200], nn_data[:40]])
+    model = UMAP(
+        n_neighbors=10,
+        n_epochs=20,
+        output_dens=True,
+        random_state=42,
+        compatibility_layout=compatibility_layout,
+    ).fit(data)
+
+    graph = model.graph_.tocoo()
+    # The layout drops edges with less than 1 / n_epochs of the largest weight
+    kept = graph.data >= graph.data.max() / 20.0
+    graph = scipy.sparse.coo_matrix(
+        (graph.data[kept], (graph.row[kept], graph.col[kept])), shape=graph.shape
+    )
+    squared = np.sum((data[graph.row] - data[graph.col]) ** 2, axis=1)
+    weighted = np.zeros(data.shape[0])
+    total = np.zeros(data.shape[0])
+    for ends in (graph.row, graph.col):
+        np.add.at(weighted, ends, graph.data * squared)
+        np.add.at(total, ends, graph.data)
+    expected = np.log(1e-8 + weighted / total)
+
+    np.testing.assert_allclose(model.rad_orig_, expected, rtol=1e-4, atol=1e-4)
