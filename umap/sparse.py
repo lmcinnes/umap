@@ -572,10 +572,11 @@ def sparse_ll_dirichlet(ind1, data1, ind2, data2):
     for d2 in data2:
         self_denom2 += log_single_beta(d2)
 
-    return np.sqrt(
-        1.0 / n2 * (log_b - log_beta(n1, n2) - (self_denom2 - log_single_beta(n2)))
-        + 1.0 / n1 * (log_b - log_beta(n2, n1) - (self_denom1 - log_single_beta(n1)))
-    )
+    # The approximations above can make this slightly negative for (near) equal data
+    squared = 1.0 / n2 * (
+        log_b - log_beta(n1, n2) - (self_denom2 - log_single_beta(n2))
+    ) + 1.0 / n1 * (log_b - log_beta(n2, n1) - (self_denom1 - log_single_beta(n1)))
+    return np.sqrt(max(squared, 0.0))
 
 
 sparse_named_distances = {
