@@ -7,7 +7,10 @@ from sklearn.datasets import make_blobs
 
 from umap import UMAP
 from umap import label_prop
+from umap.init_balance import pressure_over_tension
 from umap.umap_ import fuzzy_simplicial_set
+
+_COARSE_LAYOUT = label_prop.optimize_layout_euclidean_coarse
 
 
 def _fit(data, **kwargs):
@@ -213,6 +216,143 @@ def test_invalid_hub_selection_rejected():
             random_state=np.random.RandomState(0),
             hub_selection="bogus",
         )
+
+
+def _recursive_init_recording_starts(monkeypatch, graph, data, **kwargs):
+    """Run recursive_init; also return what each coarse layout started from."""
+    starts = []
+
+    def spy(head, indptr, indices, weights, n_epochs, n_vertices, *rest):
+        _, a, b, gamma, _, rate, _, _, window = rest
+        edges = scipy.sparse.csr_matrix(
+            (weights, indices, indptr), shape=(n_vertices, n_vertices)
+        )
+        settings = dict(
+            a=a,
+            b=b,
+            gamma=gamma,
+            negative_sample_rate=rate,
+            negative_selection_range=window,
+            n_epochs=n_epochs,
+        )
+        starts.append((head.copy(), edges, settings))
+        return _COARSE_LAYOUT(
+            head, indptr, indices, weights, n_epochs, n_vertices, *rest
+        )
+
+    monkeypatch.setattr(label_prop, "optimize_layout_euclidean_coarse", spy)
+    init = label_prop.recursive_init(
+        graph, data, 1.6, 0.9, random_state=np.random.RandomState(3), **kwargs
+    )
+    return init, starts
+
+
+def test_coarse_layout_rescale_starts_every_level_at_its_balance_scale(
+    multi_level_blobs, monkeypatch
+):
+    graph = fuzzy_simplicial_set(
+        multi_level_blobs, 15, 0, "euclidean", compatibility_layout=False
+    )[0].tocsr()
+    plain, plain_starts = _recursive_init_recording_starts(
+        monkeypatch, graph, multi_level_blobs
+    )
+    explicit, _ = _recursive_init_recording_starts(
+        monkeypatch, graph, multi_level_blobs, coarse_layout_rescale=None
+    )
+    balanced, starts = _recursive_init_recording_starts(
+        monkeypatch, graph, multi_level_blobs, coarse_layout_rescale="balance"
+    )
+
+    # Off by default, and the same hierarchy either way.
+    np.testing.assert_array_equal(plain, explicit)
+    sizes = [head.shape[0] for head, _, _ in starts]
+    assert sizes == [head.shape[0] for head, _, _ in plain_starts]
+    # One level on the small-input kernel and one on the windowed kernel.
+    assert len(sizes) == 2 and sizes[0] <= 1024 < sizes[1]
+
+    for head, edges, settings in starts:
+        ratio, _ = pressure_over_tension(head, edges, **settings)
+        assert ratio == pytest.approx(1.0, rel=0.02)
+    # The first coarse layout is the same in both until it is rescaled.
+    np.testing.assert_allclose(
+        starts[0][0] / np.abs(starts[0][0]).max(),
+        plain_starts[0][0] / np.abs(plain_starts[0][0]).max(),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    # As it is handed over, that layout is some way from its balance scale.
+    head, edges, settings = plain_starts[0]
+    assert abs(np.log(pressure_over_tension(head, edges, **settings)[0])) > 0.2
+
+    assert balanced.shape == plain.shape and balanced.dtype == np.float32
+    assert np.all(np.isfinite(balanced))
+    assert not np.array_equal(balanced, plain)
+
+
+def test_coarse_layout_rescale_leaves_levels_without_a_balance_scale(
+    multi_level_blobs,
+):
+    graph = fuzzy_simplicial_set(
+        multi_level_blobs, 15, 0, "euclidean", compatibility_layout=False
+    )[0].tocsr()
+    # Without repulsion no scale balances the forces.
+    plain, balanced = (
+        label_prop.recursive_init(
+            graph,
+            multi_level_blobs,
+            1.6,
+            0.9,
+            random_state=np.random.RandomState(3),
+            recursive_repulsion_strength=0.0,
+            coarse_layout_rescale=rescale,
+        )
+        for rescale in (None, "balance")
+    )
+    np.testing.assert_array_equal(plain, balanced)
+
+    layout = np.random.RandomState(0).normal(size=(50, 2)).astype(np.float32)
+    empty = scipy.sparse.csr_matrix((50, 50), dtype=np.float32)
+    assert (
+        label_prop._balance_coarse_layout(layout, empty, 1.6, 0.9, 4.0, 1, 25, 50)
+        is layout
+    )
+
+
+def test_coarse_layout_rescale_rejects_unknown_values(multi_level_blobs):
+    graph = _path_graph(2000)
+    data = np.random.RandomState(0).normal(size=(2000, 2)).astype(np.float32)
+    with pytest.raises(ValueError, match="coarse_layout_rescale must be"):
+        label_prop.recursive_init(graph, data, 1.6, 0.9, coarse_layout_rescale="span")
+    with pytest.raises(ValueError, match="coarse_layout_rescale must be"):
+        _fit(
+            multi_level_blobs[:1500],
+            recursive_init_kwds=dict(coarse_layout_rescale=True),
+        )
+
+
+def test_umap_forwards_coarse_layout_rescale(multi_level_blobs, monkeypatch, capsys):
+    calls = []
+    inner = label_prop._balance_coarse_layout
+
+    def spy(layout, *args, **kwargs):
+        calls.append(layout.shape[0])
+        return inner(layout, *args, **kwargs)
+
+    monkeypatch.setattr(label_prop, "_balance_coarse_layout", spy)
+    data = multi_level_blobs[:3000]
+
+    _fit(data, n_epochs=5)
+    assert calls == []
+
+    embedding = _fit(
+        data,
+        n_epochs=5,
+        verbose=True,
+        recursive_init_kwds=dict(coarse_layout_rescale="balance"),
+    )
+    assert len(calls) >= 1
+    assert np.all(np.isfinite(embedding))
+    assert "rescaled from a span of" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("hub_selection", ["degree", "diverse", "random"])

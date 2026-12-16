@@ -19,6 +19,10 @@ Changes since 0.6.0
   a non-Euclidean ``output_metric``, with DensMAP and with
   ``optimizer="compatibility"``. This affects only the new pipeline
   (``compatibility_layout=False``).
+* ``recursive_init_kwds`` accepts ``coarse_layout_rescale``. With
+  ``"balance"`` every coarse layout of the recursive initialization is put
+  at its own force-balance scale before it is optimized; the default
+  ``None`` leaves the recursive initialization as it was.
 * ``negative_selection_range`` now defaults to ``"auto"``, which sizes the
   hard-negative window from the data: 15% of the points, at least 1,000 and
   at most 100,000. Hard negatives are now used from about 2,000 points

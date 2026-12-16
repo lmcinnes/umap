@@ -5,8 +5,9 @@ roughly ``1 / coarsening_ratio`` as many parts, recursively, until it is small
 enough (``base_init_threshold`` nodes) to place directly from a PCA anchor of
 the data. Each coarse layout is then refined with a short Adam optimization,
 expanded back to the finer level, and Procrustes-aligned with the anchor for
-stability. :func:`recursive_init` is the entry point used by
-:func:`umap.umap_.simplicial_set_embedding`.
+stability. With ``coarse_layout_rescale="balance"`` each coarse layout is first
+put at its force-balance scale. :func:`recursive_init` is the entry point used
+by :func:`umap.umap_.simplicial_set_embedding`.
 """
 
 import numpy as np
@@ -16,6 +17,7 @@ from scipy.sparse import csr_matrix, issparse
 from sklearn.preprocessing import normalize
 from sklearn.utils.extmath import randomized_svd, svd_flip
 
+from umap.init_balance import balance_scale
 from umap.layouts import (
     _blas_threads_spin,
     _single_threaded_blas,
@@ -31,6 +33,9 @@ from umap.utils import (
 
 INT32_MIN = np.iinfo(np.int32).min + 1
 INT32_MAX = np.iinfo(np.int32).max - 1
+
+# Accepted values of ``coarse_layout_rescale``.
+COARSE_LAYOUT_RESCALES = (None, "balance")
 
 
 def _reduction_map(labels):
@@ -1082,6 +1087,54 @@ def _base_case_layout(graph, data, subset_mask, depth):
     return result.astype(np.float32)
 
 
+def _balance_coarse_layout(
+    layout,
+    edges,
+    a,
+    b,
+    gamma,
+    negative_sample_rate,
+    negative_selection_range,
+    n_epochs,
+    verbose=False,
+):
+    """``layout`` multiplied to the force-balance scale of its coarse layout.
+
+    The scale is the one at which the attraction along ``edges`` and the
+    repulsion between sampled nodes do equal work on the layout as a whole
+    (:func:`umap.init_balance.balance_scale`), for the kernel settings and the
+    number of epochs the coarse layout is about to run with. The layout is
+    returned as it is when no such scale exists.
+    """
+    found = balance_scale(
+        layout,
+        edges,
+        a,
+        b,
+        gamma=gamma,
+        negative_sample_rate=negative_sample_rate,
+        negative_selection_range=int(negative_selection_range),
+        n_epochs=int(n_epochs),
+    )
+    if found["multiplier"] is None:
+        if verbose:
+            print(
+                ts() + f" Recursive initialization: no balance scale for the"
+                f" {layout.shape[0]}-node layout; left at a span of"
+                f" {found['init_span'] or 0.0:.2f}",
+                flush=True,
+            )
+        return layout
+    if verbose:
+        print(
+            ts() + f" Recursive initialization: {layout.shape[0]}-node layout"
+            f" rescaled from a span of {found['init_span']:.2f} to its balance"
+            f" span of {found['span']:.2f}",
+            flush=True,
+        )
+    return (layout * np.float32(found["multiplier"])).astype(np.float32, copy=False)
+
+
 def label_propagation_init(
     graph,
     data,
@@ -1112,6 +1165,7 @@ def label_propagation_init(
     coarse_layout_weights="transition",
     coarsen_on_layout_weights=True,
     label_propagation_share=0.1,
+    coarse_layout_rescale=None,
     layout_graph=None,
     _hierarchy=None,
 ):
@@ -1300,6 +1354,7 @@ def label_propagation_init(
             coarse_layout_weights=coarse_layout_weights,
             coarsen_on_layout_weights=coarsen_on_layout_weights,
             label_propagation_share=label_propagation_share,
+            coarse_layout_rescale=coarse_layout_rescale,
             layout_graph=reduced_layout_graph,
             _hierarchy=_hierarchy,
         ).astype(np.float32)
@@ -1334,6 +1389,20 @@ def label_propagation_init(
         resolved_negative_selection_range_mode,
         resolved_negative_selection_range_scale,
     )
+    if coarse_layout_rescale == "balance":
+        # Start this level's layout at its own force-balance scale rather than
+        # at the size the base case or the level above left it at.
+        reduced_init = _balance_coarse_layout(
+            reduced_init,
+            layout_edges,
+            a,
+            b,
+            resolved_repulsion_strength,
+            resolved_negative_sample_rate,
+            negative_selection_range,
+            n_embedding_epochs,
+            verbose,
+        )
     # The coarse layouts run many short epochs, so their epoch loop is fused
     # into one numba call; changing numba's thread count between levels would
     # leave parked OpenMP threads spinning and stall the following regions.
@@ -1397,6 +1466,7 @@ def recursive_init(
     coarse_layout_weights="transition",
     coarsen_on_layout_weights=True,
     label_propagation_share=0.1,
+    coarse_layout_rescale=None,
     _hierarchy=None,
 ):
     """Initial UMAP coordinates from recursive label-propagation coarsening.
@@ -1463,11 +1533,25 @@ def recursive_init(
     label_propagation_share: float (optional, default 0.1)
         Minimum share of a node's edge weight a label needs in order to be
         adopted, on levels that use transition weights.
+    coarse_layout_rescale: str or None (optional, default None)
+        How each coarse layout is rescaled before it is optimized. ``None``
+        leaves it at the size it is handed: the base-case span at the coarsest
+        level, and the expansion of the level above after that. ``"balance"``
+        multiplies it to its force-balance scale, computed by
+        :func:`umap.init_balance.balance_scale` from that level's graph and
+        its curve parameters, repulsion strength, negative sample rate,
+        negative selection range and number of epochs. A level for which no
+        balance scale exists is left as it is.
 
     Returns
     -------
     init: array of shape (n_samples, n_components), float32
     """
+    if coarse_layout_rescale not in COARSE_LAYOUT_RESCALES:
+        raise ValueError(
+            "coarse_layout_rescale must be None or 'balance'; got "
+            f"{coarse_layout_rescale!r}"
+        )
     if random_state is None:
         random_state = np.random.RandomState()
     if pca_random_state is None:
@@ -1510,5 +1594,6 @@ def recursive_init(
         coarse_layout_weights=coarse_layout_weights,
         coarsen_on_layout_weights=coarsen_on_layout_weights,
         label_propagation_share=label_propagation_share,
+        coarse_layout_rescale=coarse_layout_rescale,
     )
     return init.astype(np.float32)

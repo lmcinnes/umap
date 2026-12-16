@@ -101,6 +101,7 @@ RECURSIVE_INIT_KWDS = frozenset(
         "recursive_negative_selection_range_mode",
         "recursive_negative_selection_range_scale",
         "label_propagation_share",
+        "coarse_layout_rescale",
     )
 )
 DEFAULT_MODERN_OPTIMIZER = "adam"

@@ -409,6 +409,19 @@ provided for experimentation and apply only when
     or ``anchor_method``. Unknown keys raise a ``ValueError``; the accepted
     keys are listed in ``umap.umap_.RECURSIVE_INIT_KWDS``.
 
+    One of them, ``coarse_layout_rescale``, applies the ``"balance"``
+    calculation inside the recursive initialization as well. By default
+    (``None``) only the coarsest level is given a size, a span that grows
+    with its number of nodes and its depth, and every later level starts at
+    whatever size the expansion of the level above leaves it.
+    ``recursive_init_kwds={"coarse_layout_rescale": "balance"}`` instead
+    multiplies each coarse layout, the coarsest included, to its own
+    force-balance scale before that level is optimized, using the level's
+    graph and its own curve parameters, repulsion strength, negative sample
+    rate and negative selection range. The finished initialization is still
+    rescaled by ``init_rescale`` afterwards. This changes the shape of the
+    initialization, and with it the scale at which the layout starts.
+
 Using the new optimizers with DensMAP
 -------------------------------------
 

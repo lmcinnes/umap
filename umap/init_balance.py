@@ -25,7 +25,9 @@ is under net pressure and expands; above it it is under net tension.
 Nothing is fitted. ``a``, ``b``, ``gamma``, the negative sample rate, the
 hard-negative window and its repulsion scale enter as the Adam and momentum
 layouts apply them: negatives are drawn from the same kind of projection-order
-window, with the layout's starting ``negative_sample_scale``.
+window, with the layout's starting ``negative_sample_scale``. Layouts of at
+most 1,024 points use the small-input kernels, which halve the attraction and
+draw negatives from every point at full strength.
 
 What it is, and is not:
 
@@ -145,6 +147,10 @@ def _layout_settings(
     if prune:
         graph = _prune_graph(graph, n_epochs, densmap)
     resolved = int(resolve_negative_selection_range(n, negative_selection_range))
+    if n <= _SMALL_LAYOUT:
+        # The small-input kernels draw negatives from every point at full
+        # strength, whatever the window and scale settings.
+        return graph, n, 1.0
     window = int(min(n, max(_MIN_WINDOW, resolved)))
     if negative_sample_scale is not None and negative_sample_scale >= 0.0:
         scale = float(negative_sample_scale)
@@ -539,7 +545,9 @@ def balance_scale(
         Negative samples per positive sample, as given to UMAP.
 
     negative_selection_range: "auto", int or float (optional, default "auto")
-        Hard-negative window setting, as given to UMAP.
+        Hard-negative window setting, as given to UMAP. Layouts of at most
+        1,024 points draw negatives from every point at full strength, so
+        this and the next two settings have no effect on them.
 
     negative_sample_scale: float or None (optional, default None)
         Repulsion scale of hard negatives; ``None`` is the layout's own

@@ -128,6 +128,72 @@ def test_balance_scale_uses_the_layouts_window_and_repulsion_scale(layout):
     assert given["multiplier"] > found["multiplier"]
 
 
+def _exact_small_layout_ratio(points, graph, a, b, gamma, rate, n_epochs):
+    """Pressure over tension of a small layout, from every edge and every pair.
+
+    As the small-input kernels apply the forces: each stored edge at its
+    sampling rate with half-strength attraction, and negatives drawn from every
+    point at full strength.
+    """
+    pruned = graph.tocsr(copy=True)
+    pruned.data[pruned.data < pruned.data.max() / n_epochs] = 0.0
+    pruned.eliminate_zeros()
+    edges = pruned.tocoo()
+    x = points.astype(np.float64)
+    d = np.linalg.norm(x[edges.row] - x[edges.col], axis=1)
+    t = a * d ** (2.0 * b)
+    tension = 0.5 * np.sum(edges.data * t / (1.0 + t)) / edges.data.sum()
+    pair = np.sqrt(((x[:, None, :] - x[None, :, :]) ** 2).sum(axis=-1))
+    h = 2.0 * b * pair / ((0.001 + pair**2) * (1.0 + a * pair ** (2.0 * b)))
+    work = (np.tanh(h) * pair / (2.0 * b)).mean(axis=1)  # the source included
+    rows = np.asarray(pruned.sum(axis=1)).ravel()
+    pressure = (rate / 1.5) * min(gamma, 16.0) * np.sum(rows * work) / rows.sum()
+    return pressure / tension
+
+
+@pytest.mark.parametrize(
+    "gamma,rate,n_epochs", [(1.0, 5, 500), (4.0, 1, 138), (30.0, 5, 200)]
+)
+def test_small_layout_balance_matches_the_small_kernels_forces(
+    small_layout, gamma, rate, n_epochs
+):
+    points, graph = small_layout
+    found = balance_scale(
+        points,
+        graph,
+        A,
+        B,
+        gamma=gamma,
+        negative_sample_rate=rate,
+        negative_selection_range=300,  # the small kernels have no window
+        n_epochs=n_epochs,
+    )
+    ratio = _exact_small_layout_ratio(
+        points * found["multiplier"], graph, A, B, gamma, rate, n_epochs
+    )
+    assert ratio == pytest.approx(1.0, rel=0.05)
+
+
+def test_small_layouts_ignore_the_window_settings(small_layout):
+    points, graph = small_layout
+    n = points.shape[0]
+    plain = balance_scale(points, graph, A, B)
+    assert plain["window"] == n
+    assert plain["negative_sample_scale"] == 1.0
+    for settings in (
+        dict(negative_selection_range=250),
+        dict(negative_selection_range=0.3),
+        dict(negative_sample_scale=0.4),
+        dict(negative_sample_scale_adaptation_samples=0),
+    ):
+        found = balance_scale(points, graph, A, B, **settings)
+        assert found["window"] == n
+        assert found["negative_sample_scale"] == 1.0
+        assert found["multiplier"] == plain["multiplier"]
+    with pytest.raises(ValueError, match="negative_selection_range"):
+        balance_scale(points, graph, A, B, negative_selection_range=0)
+
+
 def test_balance_scale_prunes_the_graph_as_the_layout_does(layout):
     points, graph = layout
     pruned = graph.copy()
