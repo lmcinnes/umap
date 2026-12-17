@@ -72,7 +72,9 @@ def make_trustworthiness_calculator(metric):  # pragma: no cover
 def trustworthiness_vector(
     source, embedding, max_k, metric="euclidean"
 ):  # pragma: no cover
-    tree = KDTree(embedding, metric=metric)
+    # ``metric`` is the metric of the source space; neighbors in the embedding
+    # are always Euclidean, as in sklearn.manifold.trustworthiness
+    tree = KDTree(embedding)
     # Query one extra neighbour, since the closest one is the point itself
     indices_embedded = tree.query(embedding, k=max_k + 1, return_distance=False)
     # Drop the actual point itself

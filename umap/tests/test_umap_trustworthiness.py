@@ -194,3 +194,16 @@ def test_trustworthiness_vector_matches_sklearn():
     for k in range(1, max_k + 1):
         expected = trustworthiness(data, embedding, n_neighbors=k)
         np.testing.assert_allclose(trust[k], expected, rtol=1e-10)
+
+
+@pytest.mark.parametrize("metric", ["manhattan", "chebyshev", "cosine", "correlation"])
+def test_trustworthiness_vector_non_euclidean_metric_matches_sklearn(metric):
+    # metric only applies to the source data; embedding neighbors are Euclidean
+    rng = np.random.RandomState(42)
+    data = rng.rand(60, 5)
+    embedding = rng.rand(60, 2)
+    max_k = 10
+    trust = trustworthiness_vector(data, embedding, max_k, metric=metric)
+    for k in range(1, max_k + 1):
+        expected = trustworthiness(data, embedding, n_neighbors=k, metric=metric)
+        np.testing.assert_allclose(trust[k], expected, rtol=1e-10)
