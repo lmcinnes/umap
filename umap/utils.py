@@ -236,9 +236,13 @@ def average_nn_distance(dist_matrix):
     """
     row_idx, col_idx, val = scipy.sparse.find(dist_matrix)
 
-    # Count/sum is done per row
-    count_non_zero_elems = np.bincount(row_idx)
-    sum_non_zero_elems = np.bincount(row_idx, weights=val)
+    # Count/sum is done per row. bincount is sized by the largest index it
+    # actually sees, so a graph whose trailing rows are empty comes back
+    # shorter than the graph has rows; those vertices then vanish from the
+    # result instead of being reported as disconnected below.
+    n_rows = dist_matrix.shape[0]
+    count_non_zero_elems = np.bincount(row_idx, minlength=n_rows)
+    sum_non_zero_elems = np.bincount(row_idx, weights=val, minlength=n_rows)
     averages = sum_non_zero_elems / count_non_zero_elems
 
     if any(np.isnan(averages)):
