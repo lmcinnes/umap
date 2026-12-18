@@ -164,8 +164,8 @@ provide additional CPU optimizations:
 
     pip install umap-learn[tbb]
 
-RINND can optionally accelerate nearest-neighbor graph construction for supported
-dense metrics and parameter combinations:
+The optional RINND backend can accelerate nearest-neighbor graph
+construction for dense data. Recent builds also support SciPy sparse matrices.
 
 .. code:: bash
 
