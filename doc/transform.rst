@@ -247,3 +247,26 @@ scores (within the potential noise in such scoring mind you). However
 for more interesting datasets the larger dimensional embedding might have
 been a significant gain -- it is certainly worth exploring as one of the
 parameters in a grid search across a pipeline that includes UMAP.
+
+Comparing transformed subsets
+-----------------------------
+
+Passing the original training input to a fitted model's
+``transform`` method returns the embedding computed during fitting.
+Transforming a subset of the training rows estimates their positions
+against that fitted embedding. Those estimates can differ from the
+corresponding rows in the fitted embedding.
+
+For new data, edge pruning and layout optimization use weights across
+the transform batch. With ``n_epochs=None``, the optimization budget
+also depends on the number of rows in the batch. ``transform_seed``
+controls the randomness for repeated calls on the same batch.
+
+To compare subsets in the same coordinates, transform their rows
+together and select the rows you need from that result. For example,
+the following code selects test images of the digit 3.
+
+.. code:: python3
+
+    test_embedding = trans.transform(X_test)
+    threes = test_embedding[y_test == 3]
