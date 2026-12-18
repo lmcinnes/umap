@@ -219,11 +219,14 @@ def average_nn_distance(dist_matrix):
 
     """
     row_idx, col_idx, val = scipy.sparse.find(dist_matrix)
+    n_rows = dist_matrix.shape[0]
 
-    # Count/sum is done per row
-    count_non_zero_elems = np.bincount(row_idx)
-    sum_non_zero_elems = np.bincount(row_idx, weights=val)
-    averages = sum_non_zero_elems / count_non_zero_elems
+    # Count/sum is done per row. minlength keeps trailing rows that have no
+    # neighbors, so the result has one entry per row of dist_matrix.
+    count_non_zero_elems = np.bincount(row_idx, minlength=n_rows)
+    sum_non_zero_elems = np.bincount(row_idx, weights=val, minlength=n_rows)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        averages = sum_non_zero_elems / count_non_zero_elems
 
     if any(np.isnan(averages)):
         warn(
