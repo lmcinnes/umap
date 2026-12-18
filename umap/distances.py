@@ -1529,6 +1529,8 @@ def chunked_parallel_special_metric(X, Y=None, metric=hellinger, chunk_size=16):
             for i in range(n, chunk_end_n):
                 for j in range(m, chunk_end_m):
                     result[i, j] = metric(X[i], XX[j])
+                    if symmetrical and m != n:
+                        result[j, i] = result[i, j]
     return result
 
 
