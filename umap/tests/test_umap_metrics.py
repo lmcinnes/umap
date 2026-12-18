@@ -937,3 +937,17 @@ def test_umap_metric_docs_cover_builtin_metrics_and_kwds():
         assert (
             f"``{kwarg}``" in fuzzy_simplicial_set.__doc__
         ), f"metric_kwds key {kwarg} missing from fuzzy_simplicial_set docstring"
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2, 5])
+def test_chunked_parallel_special_metric(chunk_size):
+    x = np.arange(10, dtype=np.float64).reshape(5, 2)
+    expected = np.linalg.norm(x[:, None] - x[None, :], axis=2)
+    actual = dist.chunked_parallel_special_metric(
+        x, metric=dist.euclidean, chunk_size=chunk_size
+    )
+    assert_allclose(actual, expected)
+    rectangular = dist.chunked_parallel_special_metric(
+        x, x[:3], metric=dist.euclidean, chunk_size=chunk_size
+    )
+    assert_allclose(rectangular, expected[:, :3])
