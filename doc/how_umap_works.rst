@@ -328,7 +328,7 @@ functors from algebraic topology and then adapting them to apply to
 metric spaces and fuzzy simplicial sets. The mathematics involved in
 this is outside the scope of this exposition, but for those interested
 you can look at the `original work on this by David
-Spivak <http://math.mit.edu/~dspivak/files/metric_realization.pdf>`__
+Spivak <https://dspivak.net/metric_realization.pdf>`__
 and our `paper <https://arxiv.org/abs/1802.03426>`__. It will have to
 suffice to say that there is some mathematical machinery that lets us
 realize this intuition in a well defined way.
