@@ -69,8 +69,12 @@ except ImportError:
     RINND = None
     rinnd_named_distances = {}
 
-# rinnd.version() is not a reliable feature check; n_jobs arrived in RINND 0.3.
-_HAVE_RINND = RINND is not None and "n_jobs" in inspect.signature(RINND).parameters
+# rinnd.version() is not a reliable feature check. Inspect the API once, and
+# only pass build options supported by the installed wheel.
+_RINND_PARAMETERS = (
+    frozenset(inspect.signature(RINND).parameters) if RINND is not None else frozenset()
+)
+_HAVE_RINND = "n_jobs" in _RINND_PARAMETERS
 
 locale.setlocale(locale.LC_NUMERIC, "C")
 
@@ -158,6 +162,12 @@ RINND_METRICS = frozenset(
         "symmetric_kl",
     )
 )
+# Sparse divergences use different smoothing in the two libraries.
+RINND_SPARSE_METRICS = RINND_METRICS.intersection(pynn_sparse_named_distances) - {
+    "jensen_shannon",
+    "symmetric_kl",
+}
+RINND_PROGRESSIVE_METRICS = frozenset(("euclidean", "l2", "sqeuclidean", "cosine"))
 
 _INPUT_HASH_ALGORITHM = "blake2b-tree-v1"
 _INPUT_HASH_CHUNK_SIZE = 16 * 1024 * 1024
@@ -615,13 +625,17 @@ def _rinnd_eligibility(X, n_neighbors, metric, metric_kwds, compatibility_layout
             "compatibility_layout=True always uses PyNNDescent; set "
             "compatibility_layout=False to use RINND",
         )
-    if scipy.sparse.issparse(X):
-        return False, "RINND does not support sparse input"
-    if not isinstance(X, np.ndarray) or X.ndim != 2:
-        return False, "RINND requires a two-dimensional NumPy array"
+    is_sparse = scipy.sparse.issparse(X)
+    if is_sparse and "adaptive_handoff" not in _RINND_PARAMETERS:
+        # Sparse input arrived with the 0.5.3 API. Older wheels only accept
+        # ndarrays and do not expose a separate sparse capability flag.
+        return False, "the installed RINND does not support sparse input"
+    if not (is_sparse or isinstance(X, np.ndarray)) or X.ndim != 2:
+        return False, "RINND requires a two-dimensional array"
     if X.dtype != np.float32:
         return False, "RINND requires float32 input"
-    if not isinstance(metric, str) or metric not in RINND_METRICS:
+    metrics = RINND_SPARSE_METRICS if is_sparse else RINND_METRICS
+    if not isinstance(metric, str) or metric not in metrics:
         return False, "metric is not enabled for the RINND backend"
     if metric not in rinnd_named_distances:
         return False, "metric is not supported by the installed RINND"
@@ -632,16 +646,44 @@ def _rinnd_eligibility(X, n_neighbors, metric, metric_kwds, compatibility_layout
     return True, None
 
 
-def _rows_are_normalized(X):
-    squared_norms = np.einsum("ij,ij->i", X, X, dtype=np.float64)
-    return bool(np.all(np.abs(squared_norms - 1.0) <= 1e-3))
+def _rinnd_build_options(n_features, n_neighbors):
+    """Tune progressive dense builds for graph recall and construction time."""
+    # RINND disables integer dot products above this width to avoid overflow.
+    if "progressive_build" not in _RINND_PARAMETERS or n_features > 65_793:
+        return {}
+    if n_features < 8:
+        # Short float distances are cheap and quantization can collapse
+        # many distinct neighbors into ties, especially in 2D.
+        return {"progressive_build": False}
+
+    if n_features < 512:
+        if "adaptive_handoff" not in _RINND_PARAMETERS:
+            # RINND 0.5.1 and 0.5.2 only auto-select SQ8 at 512 features.
+            return {"progressive_build": True} if n_features >= 64 else {}
+        # Use RINND's graph-only schedule even when transform needs an index.
+        options = dict(progressive_build=True, adaptive_handoff=True)
+    elif "initial_single_pass_rounds" in _RINND_PARAMETERS:
+        # Wide SQ8 builds benefit from fewer retries in the expensive first
+        # rounds. Keep retries and convergence-based stopping for refinement.
+        options = dict(initial_single_pass_rounds=2)
+    else:
+        return {}
+
+    # Recent RINND uses max_candidates as given. Retain extra breadth for
+    # small k and favor underrepresented candidates to limit recall loss.
+    options.update(max_candidates=max(18, min(60, n_neighbors)), delta=0.01)
+    if "degree_weighting" in _RINND_PARAMETERS:
+        options["degree_weighting"] = True
+    return options
 
 
 def _build_rinnd(data, n_neighbors, graph_only=False, **kwargs):
-    if kwargs["metric"] == "cosine":
-        kwargs = dict(
-            kwargs, normalize=True, input_normalized=_rows_are_normalized(data)
-        )
+    metric = kwargs["metric"]
+    if not scipy.sparse.issparse(data) and metric in RINND_PROGRESSIVE_METRICS:
+        if metric == "cosine":
+            # RINND normalizes rows in parallel while copying the input.
+            kwargs["normalize"] = True
+        kwargs.update(_rinnd_build_options(data.shape[1], n_neighbors))
     # RINND omits each point from its own neighbor list; it is added back below.
     return RINND(data, n_neighbors=n_neighbors, graph_only=graph_only, **kwargs)
 
@@ -690,10 +732,13 @@ class _RINNDIndex:
         self._native_index().prepare()
 
     def update(self, X):
-        self._data = np.vstack((self._data, X))
+        if scipy.sparse.issparse(self._data):
+            self._data = scipy.sparse.vstack((self._data, X), format="csr")
+        else:
+            self._data = np.vstack((self._data, X))
         self._build()
 
-    # Native RINND indexes cannot be pickled; the search index is rebuilt lazily.
+    # Omit native state to avoid duplicating the data and to support older wheels.
     def __getstate__(self):
         state = self.__dict__.copy()
         state["_index"] = None
@@ -721,7 +766,7 @@ def nearest_neighbors(
 
     Parameters
     ----------
-    X: array of shape (n_samples, n_features)
+    X: array or sparse matrix of shape (n_samples, n_features)
         The input data to compute the k-neighbor graph of.
 
     n_neighbors: int
@@ -2992,8 +3037,9 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         Backend used for approximate nearest-neighbor construction. Valid values
         are "auto", "pynndescent", and "rinnd". The "auto" setting uses RINND
         when installed and compatible with the input parameters, and otherwise
-        falls back to PyNNDescent. RINND requires dense float32 input, a
-        supported named metric, and empty metric_kwds; it honors n_jobs.
+        falls back to PyNNDescent. RINND requires float32 input, a supported
+        named metric, and empty metric_kwds. Sparse input requires a RINND
+        build with sparse support. RINND honors n_jobs.
 
     set_op_mix_ratio: float (optional, default 1.0)
         Interpolate between (fuzzy) union and intersection as the set operation

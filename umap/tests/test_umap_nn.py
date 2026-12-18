@@ -3,6 +3,7 @@ import pickle
 import numpy as np
 import pytest
 from numpy.testing import assert_array_almost_equal
+from scipy import sparse
 from sklearn.neighbors import KDTree
 from sklearn.preprocessing import normalize
 
@@ -43,7 +44,7 @@ class FakeRINND:
     instances = []
 
     def __init__(self, data, n_neighbors, **kwargs):
-        self.data = np.array(data, copy=True)
+        self.data = data.copy()
         self.kwargs = kwargs
         self.is_prepared = False
         n_samples = data.shape[0]
@@ -79,6 +80,7 @@ def fake_rinnd(monkeypatch):
     FakeRINND.instances = []
     monkeypatch.setattr(umap_module, "RINND", FakeRINND)
     monkeypatch.setattr(umap_module, "_HAVE_RINND", True)
+    monkeypatch.setattr(umap_module, "_RINND_PARAMETERS", {"n_jobs"})
     monkeypatch.setattr(
         umap_module,
         "rinnd_named_distances",
@@ -141,6 +143,93 @@ def test_rinnd_eligibility_rejects_sparse_and_outdated_rinnd(
     assert "0.3.1" in _rinnd_eligibility(data, 10, "euclidean", {}, False)[1]
 
 
+@pytest.mark.parametrize(
+    "width, metric, recent, progressive, handoff, single_pass_rounds",
+    [
+        (4, "euclidean", True, False, None, None),
+        (50, "euclidean", True, True, True, None),
+        (50, "euclidean", False, None, None, None),
+        (64, "cosine", False, True, None, None),
+        (511, "sqeuclidean", True, True, True, None),
+        (512, "cosine", True, None, None, 2),
+        (1024, "l2", True, None, None, 2),
+        (1024, "euclidean", False, None, None, None),
+        (512, "manhattan", True, None, None, None),
+    ],
+)
+def test_rinnd_build_options(
+    fake_rinnd, width, metric, recent, progressive, handoff, single_pass_rounds
+):
+    params = umap_module._RINND_PARAMETERS
+    params.add("progressive_build")
+    if recent:
+        params.update(
+            ("adaptive_handoff", "initial_single_pass_rounds", "degree_weighting")
+        )
+    data = np.ones((64, width), dtype=np.float32)
+    for k, graph_only in ((15, False), (30, True)):
+        nearest_neighbors(
+            data,
+            k,
+            metric,
+            {},
+            metric == "cosine",
+            42,
+            nearest_neighbor_backend="rinnd",
+            compatibility_layout=False,
+            graph_only=graph_only,
+        )
+        options = fake_rinnd.instances[-1].kwargs
+        assert options.get("progressive_build") is progressive
+        assert options.get("adaptive_handoff") is handoff
+        assert options.get("initial_single_pass_rounds") == single_pass_rounds
+        assert options["graph_only"] is graph_only
+        if handoff or single_pass_rounds:
+            assert options["degree_weighting"]
+            assert options["max_candidates"] == max(18, k)
+            assert options["delta"] == 0.01
+        else:
+            assert "degree_weighting" not in options
+            assert "delta" not in options
+            assert options["max_candidates"] == int(1.5 * k)
+
+
+def test_rinnd_sparse_auto_and_update(fake_rinnd):
+    data = sparse.eye(umap_module.RINND_MIN_SAMPLES, dtype=np.float32, format="csr")
+
+    def build(metric):
+        return nearest_neighbors(
+            data, 5, metric, {}, True, 42, compatibility_layout=False
+        )[2]
+
+    assert isinstance(build("cosine"), FakeNNDescent)
+    umap_module._RINND_PARAMETERS.update(
+        (
+            "progressive_build",
+            "adaptive_handoff",
+            "initial_single_pass_rounds",
+            "degree_weighting",
+        )
+    )
+    for metric in ("jensen_shannon", "symmetric_kl"):
+        assert isinstance(build(metric), FakeNNDescent)
+    index = build("cosine")
+    assert isinstance(index, umap_module._RINNDIndex)
+    index.update(data[:2])
+    assert index._raw_data.shape[0] == data.shape[0] + 2
+    for native in fake_rinnd.instances:
+        assert sparse.isspmatrix_csr(native.data)
+        assert not {
+            "normalize",
+            "input_normalized",
+            "progressive_build",
+            "adaptive_handoff",
+            "initial_single_pass_rounds",
+            "degree_weighting",
+            "delta",
+        }.intersection(native.kwargs)
+
+
 def test_nearest_neighbors_rinnd_honors_n_jobs_and_includes_self(fake_rinnd):
     data = np.arange(128, dtype=np.float32).reshape(32, 4) + 1.0
     original_data = data.copy()
@@ -161,8 +250,10 @@ def test_nearest_neighbors_rinnd_honors_n_jobs_and_includes_self(fake_rinnd):
     np.testing.assert_array_equal(data, original_data)
     assert built.kwargs["n_jobs"] == 3
     assert built.kwargs["normalize"]
-    assert not built.kwargs["input_normalized"]
+    assert "input_normalized" not in built.kwargs
     assert not built.kwargs["graph_only"]
+    assert "progressive_build" not in built.kwargs
+    assert "adaptive_handoff" not in built.kwargs
     assert built.neighbor_graph[0].shape == (32, 5)
     np.testing.assert_array_equal(indices[:, 0], np.arange(32))
     np.testing.assert_array_equal(indices[:, 1:], built.neighbor_graph[0][:, :4])
@@ -171,9 +262,9 @@ def test_nearest_neighbors_rinnd_honors_n_jobs_and_includes_self(fake_rinnd):
     assert index._angular_trees
 
 
-def test_nearest_neighbors_rinnd_skips_normalizing_normalized_cosine_data(fake_rinnd):
-    data = normalize(np.random.RandomState(0).normal(size=(32, 4))).astype(np.float32)
-
+@pytest.mark.parametrize("graph_only", [False, True])
+def test_rinnd_delegates_cosine_normalization(fake_rinnd, graph_only):
+    data = normalize(np.random.RandomState(0).normal(size=(32, 50))).astype(np.float32)
     nearest_neighbors(
         data,
         5,
@@ -183,9 +274,12 @@ def test_nearest_neighbors_rinnd_skips_normalizing_normalized_cosine_data(fake_r
         42,
         nearest_neighbor_backend="rinnd",
         compatibility_layout=False,
+        graph_only=graph_only,
     )
 
-    assert fake_rinnd.instances[-1].kwargs["input_normalized"]
+    options = fake_rinnd.instances[-1].kwargs
+    assert options["normalize"]
+    assert "input_normalized" not in options
 
 
 def test_nearest_neighbors_graph_only_returns_no_index(fake_rinnd):
@@ -274,7 +368,8 @@ def test_rinnd_index_update_rebuilds_with_appended_data(fake_rinnd):
 
     assert index._raw_data.shape == (36, 4)
     assert index.neighbor_graph[0].shape == (36, 5)
-    assert not fake_rinnd.instances[-1].kwargs["input_normalized"]
+    assert fake_rinnd.instances[-1].kwargs["normalize"]
+    assert "input_normalized" not in fake_rinnd.instances[-1].kwargs
     assert not index._index.is_prepared
 
 
@@ -329,9 +424,16 @@ def test_nearest_neighbors_explicit_pynndescent(fake_rinnd):
 
 
 @pytest.mark.skipif(not umap_module._HAVE_RINND, reason="requires RINND >= 0.3.1")
-@pytest.mark.parametrize("metric", ["euclidean", "cosine"])
-def test_real_rinnd_graph_matches_pynndescent_layout(metric):
-    data = np.random.RandomState(0).normal(size=(600, 8)).astype(np.float32)
+@pytest.mark.parametrize(
+    "metric, width",
+    [("euclidean", 50), ("cosine", 8), ("cosine", 512), ("euclidean", 1024)],
+)
+def test_real_rinnd_graph_matches_pynndescent_layout(metric, width):
+    rng = np.random.RandomState(0)
+    data = rng.normal(size=(600, 8))
+    if width != 8:
+        data = data @ rng.normal(size=(8, width))
+    data = data.astype(np.float32)
 
     indices, dists, index = nearest_neighbors(
         data,
@@ -364,6 +466,64 @@ def test_real_rinnd_graph_matches_pynndescent_layout(metric):
     assert graph_indices.shape == indices.shape
     query_indices, _ = index.query(data[:5], 3)
     np.testing.assert_array_equal(query_indices[:, 0], np.arange(5))
+
+
+@pytest.mark.skipif(not umap_module._HAVE_RINND, reason="requires RINND >= 0.3.1")
+@pytest.mark.parametrize("graph_only", [False, True])
+def test_real_rinnd_cosine_normalizes_nearly_unit_rows(graph_only):
+    unit = normalize(np.random.RandomState(42).uniform(size=(300, 50))).astype(
+        np.float32
+    )
+    # The former tolerance on squared norms misclassified these rows as unit length.
+    data = unit * np.float32(0.9996)
+    indices, dists, _ = nearest_neighbors(
+        data,
+        15,
+        "cosine",
+        {},
+        True,
+        42,
+        n_jobs=2,
+        nearest_neighbor_backend="rinnd",
+        compatibility_layout=False,
+        graph_only=graph_only,
+    )
+    expected = 1 - np.einsum("ij,ikj->ik", unit, unit[indices])
+    np.testing.assert_allclose(dists, expected, atol=2e-6)
+    np.testing.assert_array_equal(data, unit * np.float32(0.9996))
+
+
+@pytest.mark.skipif(
+    "adaptive_handoff" not in umap_module._RINND_PARAMETERS,
+    reason="requires RINND with sparse support",
+)
+@pytest.mark.parametrize("metric", ["euclidean", "cosine"])
+def test_real_rinnd_sparse_graph_and_transform(sparse_nn_data, metric):
+    data = sparse_nn_data[:320].astype(np.float32)
+    model = UMAP(
+        metric=metric,
+        n_neighbors=10,
+        n_jobs=2,
+        random_state=42,
+        force_approximation_algorithm=True,
+        nearest_neighbor_backend="rinnd",
+        compatibility_layout=False,
+        transform_mode="graph",
+    ).fit(data[:300])
+    indices, dists = model._knn_search_index.neighbor_graph
+    np.testing.assert_array_equal(indices[:, 0], np.arange(300))
+    np.testing.assert_array_equal(dists[:, 0], 0.0)
+    rows = data[:300].toarray()
+    if metric == "cosine":
+        rows = normalize(rows)
+        expected = 1 - (rows[:, None, :] * rows[indices]).sum(axis=2)
+    else:
+        expected = np.linalg.norm(rows[:, None, :] - rows[indices], axis=2)
+    np.testing.assert_allclose(dists, expected, atol=1e-5)
+    reloaded = pickle.loads(pickle.dumps(model))
+    transformed = reloaded.transform(data[300:])
+    assert transformed.shape == (20, 300)
+    assert np.all(transformed.getnnz(axis=1) > 0)
 
 
 @pytest.mark.skipif(not umap_module._HAVE_RINND, reason="requires RINND >= 0.3.1")
