@@ -321,9 +321,24 @@ def test_gaussian_energy_gradient(x, y):
     np.testing.assert_allclose(analytic_grad, numeric_grad, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize(
+    "x,y",
+    [
+        ([0, 0, 1, 2], [0, 0, 3, 4]),
+        ([1, -2, -0.7, 2.4], [-0.5, 1, 1.3, -0.9]),
+    ],
+)
+def test_diagonal_gaussian_energy_gradient(x, y):
+    x, y = np.array(x, dtype=np.float64), np.array(y, dtype=np.float64)
+    _, analytic_grad = dist.diagonal_gaussian_energy_grad(x, y)
+    numeric_grad = numerical_gradient(
+        lambda z: dist.diagonal_gaussian_energy_grad(z, y)[0], x
+    )
+    np.testing.assert_allclose(analytic_grad, numeric_grad, rtol=1e-5, atol=1e-6)
+
+
 # TODO
 # canberra
 # haversine
 # hyperboloid
 # spherical_gaussian_energy
-# diagonal_gaussian_energy
