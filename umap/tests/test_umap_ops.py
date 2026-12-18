@@ -991,3 +991,26 @@ def test_float32_input_check_matches_scikit_learn():
         umap_module._check_float32_input(with_inf, "allow-nan")
     # Finite rows whose float32 sum would overflow are still accepted.
     umap_module._check_float32_input(np.full((3, 4), 3e38), True)
+
+
+@pytest.mark.parametrize("compatibility_layout", [True, False])
+def test_transform_ignores_disconnected_training_points(compatibility_layout):
+    # The outlier is disconnected in fit, so its embedding is NaN. A new point
+    # with the outlier among its neighbours should be placed from the others.
+    rng = np.random.default_rng(0)
+    blob = 0.3 * rng.normal(size=(300, 5))
+    outlier = np.array([[5.0, 0.0, 0.0, 0.0, 0.0]])
+    data = np.vstack([blob, outlier]).astype(np.float32)
+    model = UMAP(
+        n_neighbors=10,
+        disconnection_distance=4.0,
+        n_epochs=30,
+        random_state=42,
+        compatibility_layout=compatibility_layout,
+    ).fit(data)
+    assert np.isnan(model.embedding_[-1]).all()
+
+    query = np.array([[3.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    assert np.argmin(np.linalg.norm(data - query, axis=1)) == len(data) - 1
+
+    assert np.isfinite(model.transform(query)).all()

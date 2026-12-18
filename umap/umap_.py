@@ -4984,6 +4984,12 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         dists = dists.astype(np.float32, order="C")
         # Exclude disconnected neighbors from the graph and bandwidth calculation.
         disconnected = dists >= self._disconnection_distance
+        # Training points that were disconnected in fit have NaN coordinates;
+        # averaging them in would make the new point NaN as well.
+        if self.transform_mode == "embedding":
+            nan_rows = ~np.all(np.isfinite(self.embedding_), axis=1)
+            if nan_rows.any():
+                disconnected |= (indices >= 0) & nan_rows[np.maximum(indices, 0)]
         indices[disconnected] = -1
         dists[disconnected] = np.inf
         adjusted_local_connectivity = max(0.0, self.local_connectivity - 1.0)
