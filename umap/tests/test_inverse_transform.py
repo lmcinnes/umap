@@ -66,3 +66,34 @@ def test_inverse_transform_with_unique_matches_deduplicated_fit():
 
     assert np.isfinite(result).all()
     np.testing.assert_allclose(result, dedup_model.inverse_transform(query))
+
+
+def test_inverse_transform_on_a_line():
+    data, _ = make_blobs(n_samples=80, n_features=4, random_state=42)
+    model = UMAP(n_components=1, n_epochs=30, random_state=42).fit(data)
+    low, high = model.embedding_.min(), model.embedding_.max()
+    query = np.array([[low], [(low + high) / 2], [high]])
+
+    result = model.inverse_transform(query)
+
+    assert result.shape == (3, data.shape[1])
+    assert np.isfinite(result).all()
+    np.testing.assert_allclose(result, model.inverse_transform(query))
+    with pytest.warns(UserWarning, match="2 inverse-transform point"):
+        mixed = model.inverse_transform([[low - 1], [low], [high], [high + 1]])
+    assert np.isfinite(mixed).all()
+
+
+def test_inverse_transform_on_a_line_finds_neighbors_on_the_same_side():
+    # One inverse epoch leaves the initial weighted interpolation unchanged.
+    data = np.arange(24, dtype=np.float32).reshape(8, 3)
+    model = UMAP(
+        n_components=1, n_neighbors=3, n_epochs=3, a=1, b=1, random_state=42
+    ).fit(data)
+    positions = np.array([10, -30, 2, -10, 3, -20, 1, -40], dtype=np.float32)
+    model.embedding_ = positions[:, None]
+
+    # The three nearest positions to 0 are 1, 2 and 3, with weights 1/(1+d²).
+    expected = np.average(data[[6, 2, 4]], axis=0, weights=[1 / 2, 1 / 5, 1 / 10])
+    result = model.inverse_transform([[0.0]])
+    np.testing.assert_allclose(result[0], expected, rtol=1e-6)
