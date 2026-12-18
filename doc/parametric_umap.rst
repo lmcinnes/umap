@@ -86,7 +86,20 @@ You can then load parametric UMAP elsewhere:
     from umap.parametric_umap import load_ParametricUMAP
     embedder = load_ParametricUMAP('/your/path/here')
 
-This loads both the UMAP object and the parametric networks it contains.
+.. warning::
+
+    Only load models from trusted sources. Loading the estimator uses
+    Python pickle, which can execute arbitrary code.
+
+Loading restores the encoder and optional decoder and rebuilds the training
+model with a fresh optimizer. To omit raw inputs, array initializations,
+neighbor caches, search indexes, landmarks, validation data and Keras fit
+arguments, use
+``embedder.save(path, exclude_raw_data=True)``. This retains the graph,
+embedding and learned weights. The encoder can still transform new samples.
+Non-parametric inverse transforms require the original training data.
+Check custom networks and other user-supplied objects for any input data
+they retain before sharing a saved model.
 
 
 Plotting loss

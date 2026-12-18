@@ -20,6 +20,20 @@ FASTMATH_FLAGS = {"nsz", "arcp", "contract", "afn", "reassoc"}
 COMPATIBILITY_FASTMATH_FLAGS = FASTMATH_FLAGS - {"contract", "arcp"}
 
 
+def _validate_knn_indices(indices, n_samples, n_rows=None):
+    """Validate neighbor IDs before narrowing casts or compiled indexing."""
+    if n_rows is None:
+        n_rows = n_samples
+    if indices.ndim != 2 or indices.shape[0] != n_rows or indices.shape[1] == 0:
+        raise ValueError(
+            f"knn_indices must be a 2D array with {n_rows} rows and at least one column"
+        )
+    if indices.dtype.kind not in "iu":
+        raise ValueError("knn_indices must contain integer indices")
+    if indices.size and (int(indices.min()) < -1 or int(indices.max()) >= n_samples):
+        raise ValueError(f"knn_indices must be -1 or between 0 and {n_samples - 1}")
+
+
 @numba.njit(parallel=True, cache=True)
 def fast_knn_indices(X, n_neighbors):
     """A fast computation of knn indices.
@@ -37,6 +51,8 @@ def fast_knn_indices(X, n_neighbors):
     knn_indices: array of shape (n_samples, n_neighbors)
         The indices on the ``n_neighbors`` closest points in the dataset.
     """
+    if n_neighbors < 1 or n_neighbors > X.shape[1]:
+        raise ValueError("n_neighbors must be between 1 and the number of columns")
     knn_indices = np.empty((X.shape[0], n_neighbors), dtype=np.int32)
     for row in numba.prange(X.shape[0]):
         # v = np.argsort(X[row])  # Need to call argsort this way for numba

@@ -646,3 +646,20 @@ def test_verbose_reports_rinnd_backend(fake_rinnd, capsys):
         compatibility_layout=False,
     )
     assert "Using RINND" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("compatibility_layout", [True, False])
+def test_smooth_knn_dist_zero_connectivity_without_positive_neighbors(
+    compatibility_layout,
+):
+    distances = np.array([[0, 0, 0], [np.inf, np.inf, np.inf]], dtype=np.float32)
+    kernel = (
+        umap_module._smooth_knn_dist_bisection
+        if compatibility_layout
+        else umap_module._smooth_knn_dist_newton
+    )
+    # Python indexing also checks bounds when Numba bounds checks are disabled.
+    for implementation in (kernel.py_func, kernel):
+        sigma, rho = implementation(distances, 3.0, 64, 0.0, 1.0)
+        np.testing.assert_array_equal(rho, [0, 0])
+        assert np.isfinite(sigma).all()

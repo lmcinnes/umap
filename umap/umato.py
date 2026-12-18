@@ -28,7 +28,13 @@ from tqdm.auto import tqdm
 import umap.distances as dist
 from umap.layouts import optimize_layout_euclidean, rdist
 from umap.umap_ import INT32_MAX, INT32_MIN, init_transform
-from umap.utils import FASTMATH_FLAGS, make_epochs_per_sample, tau_rand_int, ts
+from umap.utils import (
+    _validate_knn_indices,
+    FASTMATH_FLAGS,
+    make_epochs_per_sample,
+    tau_rand_int,
+    ts,
+)
 
 # Point roles stored in ``hub_info``.
 OUTLIER = 0
@@ -228,7 +234,10 @@ def select_hubs(knn_indices, n_hubs, data=None, metric=None, metric_kwds=None):
         The group of every point.
     """
     n_samples = knn_indices.shape[0]
-    if not 2 <= n_hubs < n_samples:
+    _validate_knn_indices(knn_indices, n_samples)
+    if data is not None and data.shape[0] != n_samples:
+        raise ValueError("data and knn_indices must have the same number of rows")
+    if not _is_positive_int(n_hubs, 2) or n_hubs >= n_samples:
         raise ValueError("n_hubs must be at least 2 and smaller than n_samples")
     knn_indices = np.ascontiguousarray(knn_indices, dtype=np.int64)
     group_size = int(np.ceil(n_samples / n_hubs))
@@ -277,6 +286,15 @@ def expand_hubs(knn_indices, hubs):
     hub_info: array of int8, shape (n_samples,)
         ``HUB`` (2), ``EXPANDED`` (1) or ``OUTLIER`` (0) for every point.
     """
+    knn_indices = np.asarray(knn_indices)
+    _validate_knn_indices(knn_indices, len(knn_indices))
+    hubs = np.asarray(hubs)
+    if (
+        hubs.ndim != 1
+        or hubs.dtype.kind not in "iu"
+        or (hubs.size and (int(hubs.min()) < 0 or int(hubs.max()) >= len(knn_indices)))
+    ):
+        raise ValueError("hubs must be a 1D array of valid integer sample indices")
     knn_indices = np.ascontiguousarray(knn_indices, dtype=np.int64)
     hubs = np.asarray(hubs, dtype=np.int64)
     return _expand_hubs(knn_indices, hubs)
@@ -557,6 +575,9 @@ def place_outliers(embedding, hub_info, knn_indices, random_state, max_passes=10
     in later passes; any left after ``max_passes`` go to the mean position of
     all embedded points.
     """
+    _validate_knn_indices(knn_indices, embedding.shape[0])
+    if hub_info.shape != (embedding.shape[0],):
+        raise ValueError("hub_info must have one entry per embedding row")
     outliers = hub_info == OUTLIER
     if not np.any(outliers):
         return embedding
@@ -1032,6 +1053,12 @@ def umato_embedding(
         point: 2 hub, 1 expanded, 0 outlier).
     """
     n_samples = graph.shape[0]
+    if (
+        graph.shape != (n_samples, n_samples)
+        or data.shape[0] != n_samples
+        or knn_indices.shape[0] != n_samples
+    ):
+        raise ValueError("graph, data and knn_indices must describe the same samples")
     if n_epochs is None:
         n_epochs = DEFAULT_LOCAL_EPOCHS
     if global_epochs is None:
