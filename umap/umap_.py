@@ -5233,6 +5233,18 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             fit_embedding = fit_embedding[unique_index]
             fit_data = fit_data[unique_index]
 
+        # Vertices that were disconnected from the graph have NaN coordinates
+        # (see fit). They cannot go into the Delaunay triangulation and carry
+        # no position to interpolate from, so leave them out.
+        fit_sigmas = self._sigmas
+        fit_rhos = self._rhos
+        connected = np.all(np.isfinite(fit_embedding), axis=1)
+        if not np.all(connected):
+            fit_embedding = fit_embedding[connected]
+            fit_data = fit_data[connected]
+            fit_sigmas = fit_sigmas[connected]
+            fit_rhos = fit_rhos[connected]
+
         # build Delaunay complex (Does this not assume a roughly euclidean output metric)?
         deltri = scipy.spatial.Delaunay(
             fit_embedding, incremental=True, qhull_options="QJ"
@@ -5369,8 +5381,8 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             head,
             tail,
             weight,
-            self._sigmas,
-            self._rhos,
+            fit_sigmas,
+            fit_rhos,
             n_epochs,
             graph.shape[1],
             epochs_per_sample,
