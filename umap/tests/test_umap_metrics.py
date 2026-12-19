@@ -605,6 +605,25 @@ def test_hellinger_proportional_inputs(dtype):
     )
 
 
+def _sparse_ll_dirichlet(x, y):
+    (ind1,), (ind2,) = np.nonzero(x), np.nonzero(y)
+    return spdist.sparse_ll_dirichlet(ind1, x[ind1], ind2, y[ind2])
+
+
+@pytest.mark.parametrize("distance", [dist.ll_dirichlet, _sparse_ll_dirichlet])
+def test_ll_dirichlet_near_equal_inputs(distance):
+    # See https://github.com/lmcinnes/umap/issues/928
+    rng = np.random.RandomState(42)
+    x = rng.randint(0, 2, 100).astype(np.float64)
+    y = x.copy()
+    y[-1] = 1.0 - y[-1]
+    assert distance(x, y) == 0.0
+
+    for mean_count in (1, 10, 100):
+        x = rng.poisson(mean_count, 20).astype(np.float64)
+        assert distance(x, x) == pytest.approx(0.0, abs=1e-6)
+
+
 def test_sparse_hellinger(sparse_spatial_data):
     dist_matrix = dist.pairwise_special_metric(
         np.abs(sparse_spatial_data[:-2].toarray())

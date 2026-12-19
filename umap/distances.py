@@ -851,10 +851,11 @@ def ll_dirichlet(data1, data2):
             if data2[i] > 0.9:
                 self_denom2 += log_single_beta(data2[i])
 
-    return np.sqrt(
-        1.0 / n2 * (log_b - log_beta(n1, n2) - (self_denom2 - log_single_beta(n2)))
-        + 1.0 / n1 * (log_b - log_beta(n2, n1) - (self_denom1 - log_single_beta(n1)))
-    )
+    # The approximations above can make this slightly negative for (near) equal data
+    squared = 1.0 / n2 * (
+        log_b - log_beta(n1, n2) - (self_denom2 - log_single_beta(n2))
+    ) + 1.0 / n1 * (log_b - log_beta(n2, n1) - (self_denom1 - log_single_beta(n1)))
+    return np.sqrt(max(squared, 0.0))
 
 
 @numba.njit(fastmath=FASTMATH_FLAGS)
