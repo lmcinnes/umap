@@ -334,6 +334,16 @@ def _datashade_points(
                 aggregation, color_key=color_key, how="eq_hist", alpha=alpha
             )
         else:
+            if not isinstance(color_key, dict):
+                unique_labels = np.unique(labels)
+                if len(color_key) < unique_labels.shape[0]:
+                    raise ValueError(
+                        "Color key must have enough colors for the number of labels"
+                    )
+                color_key = {
+                    k: matplotlib.colors.to_hex(color_key[i])
+                    for i, k in enumerate(unique_labels)
+                }
             legend_elements = [
                 Patch(facecolor=color_key[k], label=k) for k in color_key.keys()
             ]
