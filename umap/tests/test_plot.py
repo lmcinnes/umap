@@ -90,3 +90,39 @@ def test_nhood_search_uses_model_metric(metric, sparse_input):
     np.testing.assert_allclose(
         dists, np.take_along_axis(true_dmat, true_indices, axis=1), atol=1e-5
     )
+
+
+@plot_only
+@pytest.mark.parametrize(
+    "color_key",
+    [
+        ["#ff0000", "#00ff00", "#0000ff"],
+        np.array([[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]]),
+    ],
+)
+def test_datashade_points_accepts_color_key_array(mapper, iris, color_key):
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import to_hex
+    from umap import plot as umap_plot
+
+    fig, ax = plt.subplots()
+    umap_plot._datashade_points(
+        mapper.embedding_, ax, labels=iris.target, color_key=color_key
+    )
+    handles = ax.get_legend().legend_handles
+    assert [h.get_label() for h in handles] == ["0", "1", "2"]
+    assert [to_hex(h.get_facecolor()) for h in handles] == [
+        "#ff0000",
+        "#00ff00",
+        "#0000ff",
+    ]
+
+    umap_plot.connectivity(
+        mapper, show_points=True, labels=iris.target, color_key=color_key
+    )
+    plt.close("all")
+
+    with pytest.raises(ValueError, match="enough colors"):
+        umap_plot._datashade_points(
+            mapper.embedding_, labels=iris.target, color_key=color_key[:2]
+        )
