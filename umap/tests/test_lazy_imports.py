@@ -18,7 +18,7 @@ def test_import_umap_defers_optional_heavy_modules():
     loaded = _run(
         "import sys, umap; print(','.join(m for m in ("
         "'umap.parametric_umap', 'sklearn.manifold', 'sklearn.neighbors', "
-        "'tensorflow', 'keras') if m in sys.modules))"
+        "'umap._fft_repulsion', 'tensorflow', 'keras') if m in sys.modules))"
     )
     assert loaded == ""
 

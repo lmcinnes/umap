@@ -253,6 +253,32 @@ by the compatibility layout. The important question is whether the result is
 stable in the ways that matter for the analysis. See :doc:`optimizers` for a
 more complete discussion of the available choices.
 
+Reproducibility with weighted FFT
+---------------------------------
+
+For 2D and 3D Euclidean embeddings you can also request weighted FFT
+repulsion. Use a fixed integer seed, and change ``n_jobs`` to select the
+number of workers for the layout.
+
+.. code:: python3
+
+    options = dict(repulsion_method="weighted_fft", random_state=42)
+    first = umap.UMAP(n_jobs=1, **options).fit_transform(data)
+    second = umap.UMAP(n_jobs=2, **options).fit_transform(data)
+    np.testing.assert_array_equal(first, second)
+
+The grid groups points into the same blocks and adds their contributions
+in the same order regardless of the worker count. Approximate neighbor
+search can itself produce different graphs with different worker counts.
+For seeded weighted FFT fits, UMAP uses one worker for that search.
+This may increase graph construction time. To reuse the same graph inputs
+across runs, supply the same ``precomputed_knn`` arrays.
+
+This comparison assumes identical ordered data, initialization settings,
+hardware and library builds. Changing the seed or the input graph can
+change the result. See :doc:`optimizers` for grid settings and fallback
+diagnostics.
+
 Reproducibility with UMATO
 --------------------------
 

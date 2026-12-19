@@ -409,3 +409,9 @@ def test_large_edge_dataset_trains(large_data, large_landmarks):
     model = UMAPModel(1.0, 1.0, 2, encoder, None)
     history = model.fit(dataset, epochs=1, steps_per_epoch=2, verbose=0)
     assert np.isfinite(history.history["loss"]).all()
+
+
+@tf_only
+def test_weighted_fft_is_not_a_parametric_optimizer():
+    with pytest.raises(ValueError, match="repulsion_method"):
+        ParametricUMAP(repulsion_method="weighted_fft")

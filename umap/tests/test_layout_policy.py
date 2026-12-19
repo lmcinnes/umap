@@ -123,6 +123,9 @@ def test_seeded_fits_are_reproducible(blobs, kwargs):
 
 
 NEW_IN_0_6 = (
+    "repulsion_method",
+    "fft_interpolation",
+    "fft_grid_spacing",
     "compatibility_layout",
     "optimizer",
     "negative_selection_range",

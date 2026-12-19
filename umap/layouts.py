@@ -1,10 +1,11 @@
 import numbers
+from warnings import warn
 
 import numba
 import numpy as np
 from numba import types
 from numba.core import cgutils
-from numba.extending import intrinsic
+from numba.extending import intrinsic, register_jitable
 from threadpoolctl import ThreadpoolController
 from tqdm.auto import tqdm
 
@@ -197,6 +198,12 @@ def clip(val):
         return -4.0
     else:
         return val
+
+
+@register_jitable(inline="always")
+def _effective_negative_selection_range(n_vertices, resolved):
+    """Width actually used by the large Euclidean kernels after resolution."""
+    return min(n_vertices, max(200, resolved))
 
 
 @numba.njit(
@@ -483,7 +490,9 @@ def optimize_layout_euclidean_single_epoch_momentum(
     transform_mode = n_from_vertices != n_vertices
     # At least 200 candidates, but never more than the reference embedding
     # holds; otherwise the window start would be negative (out-of-bounds).
-    negative_selection_range = min(n_vertices, max(200, negative_selection_range))
+    negative_selection_range = _effective_negative_selection_range(
+        n_vertices, negative_selection_range
+    )
     if negative_sample_scale < 0.0:
         negative_sample_scaling = negative_selection_range / n_vertices
     else:
@@ -837,7 +846,9 @@ def optimize_layout_euclidean_single_epoch_adam(
     n_from_vertices = csr_indptr.shape[0] - 1
     # At least 200 candidates, but never more than the reference embedding
     # holds; otherwise the window start would be negative (out-of-bounds).
-    negative_selection_range = min(n_vertices, max(200, negative_selection_range))
+    negative_selection_range = _effective_negative_selection_range(
+        n_vertices, negative_selection_range
+    )
     if negative_sample_scale < 0.0:
         negative_sample_scaling = negative_selection_range / n_vertices
     else:
@@ -2109,8 +2120,13 @@ def _projection_order_and_source_ranks(head_embedding, tail_embedding, random_st
     there. If outliers make the buckets too coarse, an exact argsort is used
     instead.
     """
-    dim = head_embedding.shape[1]
-    projection_direction = random_state.randn(dim)
+    return _projection_order_for_direction(
+        head_embedding, tail_embedding, random_state.randn(head_embedding.shape[1])
+    )
+
+
+def _projection_order_for_direction(head_embedding, tail_embedding, projection_direction):
+    """Materialize a projection only when sampling or adapting the scale."""
     projection_direction /= np.linalg.norm(projection_direction)
     symmetric = head_embedding.shape[0] == tail_embedding.shape[0]
     # A numba projection rather than np.dot: a threaded BLAS dot leaves idle
@@ -2620,7 +2636,9 @@ def _repulsion_table_key(
     scale must match the ``negative_sample_scaling`` the kernels compute.
     """
     if negative_sample_scale < 0.0:
-        clipped_range = min(n_vertices, max(200, negative_selection_range))
+        clipped_range = _effective_negative_selection_range(
+            n_vertices, negative_selection_range
+        )
         negative_sample_scale = clipped_range / n_vertices
     if not (
         np.isfinite(a)
@@ -3083,7 +3101,9 @@ def _radial_table_adam_epoch(
     n_from_vertices = csr_indptr.shape[0] - 1
     # At least 200 candidates, but never more than the reference embedding
     # holds; otherwise the window start would be negative (out-of-bounds).
-    negative_selection_range = min(n_vertices, max(200, negative_selection_range))
+    negative_selection_range = _effective_negative_selection_range(
+        n_vertices, negative_selection_range
+    )
     if negative_sample_scale < 0.0:
         negative_sample_scaling = negative_selection_range / n_vertices
     else:
@@ -3191,6 +3211,58 @@ def _radial_table_adam_epoch(
                 )
 
 
+def _validate_repulsion_method(
+    method,
+    optimizer,
+    dim,
+    symmetric_euclidean,
+    densmap,
+    exclude_graph_neighbors,
+    fft_interpolation,
+    fft_grid_spacing,
+):
+    if method not in ("sampled", "weighted_fft"):
+        raise ValueError("repulsion_method must be 'sampled' or 'weighted_fft'")
+    if fft_interpolation not in ("auto", "linear", "quadratic"):
+        raise ValueError("fft_interpolation must be 'auto', 'linear' or 'quadratic'")
+    if fft_grid_spacing is not None and (
+        isinstance(fft_grid_spacing, (bool, np.bool_))
+        or not isinstance(fft_grid_spacing, numbers.Real)
+        or not 0 < fft_grid_spacing < np.inf
+    ):
+        raise ValueError("fft_grid_spacing must be positive and finite")
+    if method == "sampled":
+        return
+    prefix = "repulsion_method='weighted_fft' requires "
+    if optimizer != "adam":
+        raise ValueError(prefix + "optimizer='adam'")
+    if dim not in (2, 3):
+        raise ValueError(prefix + "2D or 3D output. Use 'sampled' for other dimensions.")
+    if not symmetric_euclidean:
+        raise ValueError(prefix + "a symmetric Euclidean layout")
+    if densmap:
+        raise ValueError(prefix + "densmap=False")
+    if exclude_graph_neighbors:
+        raise ValueError(prefix + "exclude_graph_neighbors=False")
+
+
+def _new_fft_stats(dim, interpolation, spacing):
+    """Resolve grid settings without loading the FFT module or allocating a mesh."""
+    if interpolation == "auto":
+        interpolation = "quadratic" if dim == 2 else "linear"
+    if spacing is None:
+        spacing = 0.1 if dim == 2 else 0.2
+    return dict(
+        interpolation=interpolation,
+        grid_spacing=float(spacing),
+        fft_epochs=0,
+        fallback_epochs=0,
+        fallback_reasons={},
+        peak_cells=0,
+        peak_bytes=0,
+    )
+
+
 def optimize_layout_euclidean(
     head_embedding,
     tail_embedding,
@@ -3226,6 +3298,10 @@ def optimize_layout_euclidean(
     _enable_radial_tables=True,
     _vertex_order=None,
     _firing_rates=None,
+    repulsion_method="sampled",
+    fft_interpolation="auto",
+    fft_grid_spacing=None,
+    _fft_stats=None,
 ):
     """Improve an embedding using stochastic gradient descent to minimize the
     fuzzy set cross entropy between the 1-skeletons of the high dimensional
@@ -3330,11 +3406,30 @@ def optimize_layout_euclidean(
         every epoch. It is applied after the optimizer computes the step, so
         optimizer state such as Adam moments is unaffected. UMATO uses it to
         move its hubs more slowly. None leaves every step unchanged.
+    repulsion_method: {"sampled", "weighted_fft"}, optional (default "sampled")
+        Use sampled negatives or approximate the window mean with an FFT
+        grid for symmetric 2D or 3D Adam fits. The small-input kernel is unchanged.
+    fft_interpolation: {"auto", "linear", "quadratic"}, optional (default "auto")
+        Interpolation for deposition and force evaluation. The automatic
+        choice is quadratic in 2D and linear in 3D.
+    fft_grid_spacing: float or None, optional (default None)
+        Grid spacing in layout units. None uses 0.1 in 2D and 0.2 in 3D.
     Returns
     -------
     embedding: array of shape (n_samples, n_components)
         The optimized embedding.
     """
+
+    _validate_repulsion_method(
+        repulsion_method,
+        optimizer,
+        head_embedding.shape[1],
+        tail_embedding is head_embedding and len(head_embedding) == n_vertices,
+        densmap,
+        exclude_graph_neighbors,
+        fft_interpolation,
+        fft_grid_spacing,
+    )
 
     if (
         _vertex_order is not None
@@ -3399,6 +3494,10 @@ def optimize_layout_euclidean(
             densmap=densmap,
             _enable_radial_tables=_enable_radial_tables,
             _firing_rates=new_rates,
+            repulsion_method=repulsion_method,
+            fft_interpolation=fft_interpolation,
+            fft_grid_spacing=fft_grid_spacing,
+            _fft_stats=_fft_stats,
         )
         _scatter_rows(permuted, perm, head_embedding)
         if isinstance(result, list):
@@ -3463,6 +3562,27 @@ def optimize_layout_euclidean(
         and head_embedding.shape[0] > 1024
         and csr_indices is not None
     )
+    weighted = None
+    if repulsion_method == "weighted_fft":
+        if _fft_stats is None:
+            _fft_stats = _new_fft_stats(dim, fft_interpolation, fft_grid_spacing)
+        if stateless_schedule and n_epochs > 1:
+            from umap._fft_repulsion import WeightedRepulsion
+
+            weighted = WeightedRepulsion(
+                h=_fft_stats["grid_spacing"],
+                order=2 if _fft_stats["interpolation"] == "linear" else 3,
+                workers=numba.get_num_threads() if dim == 3 else 1,
+            )
+        elif n_epochs > 1:
+            reason = (
+                "weighted FFT requires more than 1,024 vertices"
+                if n_vertices <= 1024
+                else "the radial-table kernel is disabled"
+            )
+            warn(f"Using sampled Adam from epoch 1 because {reason}.", RuntimeWarning)
+            _fft_stats["fallback_epochs"] = n_epochs - 1
+            _fft_stats["fallback_reasons"][reason] = n_epochs - 1
     if _firing_rates is not None and epochs_per_sample is None:
         if not stateless_schedule:
             # Only the radial-table path runs on firing rates alone.
@@ -3573,9 +3693,14 @@ def optimize_layout_euclidean(
         and optimizer in ("adam", "momentum")
         and negative_selection_range < n_vertices
     ):
-        to_node_order, source_ranks = _projection_order_and_source_ranks(
-            head_embedding, tail_embedding, random_state
-        )
+        if weighted is None:
+            to_node_order, source_ranks = _projection_order_and_source_ranks(
+                head_embedding, tail_embedding, random_state
+            )
+        else:
+            # Epoch zero is idle. Consume its direction before the hash key
+            # to retain the sampled path's RNG stream without sorting.
+            random_state.randn(dim)
 
     _table_key = None
     _repulsion_table = None
@@ -3784,6 +3909,12 @@ def optimize_layout_euclidean(
                     head_embedding, tail_embedding, random_state
                 )
         elif optimizer == "adam":
+            scheduled_range = int(negative_selection_range_schedule[n])
+            # Retain the sampled RNG stream. Most FFT epochs need neither
+            # the projection sort nor the projection-ordered position copy.
+            direction = None
+            if weighted is not None and n > 0 and scheduled_range < n_vertices:
+                direction = random_state.randn(dim)
             if (
                 negative_sample_scale_adaptation_samples > 0
                 and head_embedding.shape[0] == tail_embedding.shape[0]
@@ -3791,6 +3922,11 @@ def optimize_layout_euclidean(
                 and 10 <= n <= n_epochs // 2
                 and n % 10 == 0
             ):
+                if direction is not None:
+                    to_node_order, source_ranks = _projection_order_for_direction(
+                        head_embedding, tail_embedding, direction
+                    )
+                    direction = None
                 force_ratio = _sample_negative_force_ratio(
                     head_embedding,
                     to_node_order,
@@ -3862,6 +3998,30 @@ def optimize_layout_euclidean(
                     if _enable_radial_tables
                     else None
                 )
+                # The radial-table key includes the effective force scale
+                # even when adaptation is off and the input scale is -1.
+                draws = negative_sample_rate / 1.5
+                if weighted is not None:
+                    width = _effective_negative_selection_range(
+                        n_vertices, scheduled_range
+                    )
+                    if weighted.accumulate(
+                        head_embedding,
+                        n,
+                        width,
+                        _new_key,
+                        updates,
+                        csr_indptr,
+                        edge_firing_rates,
+                        draws,
+                    ):
+                        # The mean times the scheduled count is already in
+                        # updates. Keep the stock attraction and Adam step.
+                        draws = 0.0
+                    elif direction is not None:
+                        to_node_order, source_ranks = _projection_order_for_direction(
+                            head_embedding, tail_embedding, direction
+                        )
                 if _new_key is not None:
                     if _table_key != _new_key:
                         _repulsion_table = _make_repulsion_table(*_new_key, 9)
@@ -3869,7 +4029,7 @@ def optimize_layout_euclidean(
                             float(a), float(b_schedule[n])
                         )
                         _table_key = _new_key
-                    if negative_selection_range_schedule[n] < n_vertices:
+                    if scheduled_range < n_vertices and draws:
                         if window_positions.shape[0] != tail_embedding.shape[0]:
                             window_positions = np.empty_like(tail_embedding)
                         _gather_rows(tail_embedding, to_node_order, window_positions)
@@ -3887,7 +4047,7 @@ def optimize_layout_euclidean(
                         float(gamma_schedule[n]),
                         dim,
                         float(alpha_schedule[n]),
-                        negative_sample_rate / 1.5,
+                        draws,
                         n,
                         updates,
                         adam_m,
@@ -3896,7 +4056,7 @@ def optimize_layout_euclidean(
                         float(beta2_schedule[n]),
                         to_node_order,
                         source_ranks,
-                        int(negative_selection_range_schedule[n]),
+                        scheduled_range,
                         float(resolved_negative_sample_scale),
                         bool(exclude_graph_neighbors),
                         _repulsion_table,
@@ -3960,10 +4120,15 @@ def optimize_layout_euclidean(
             # The large Adam kernels run the whole epoch as one block, so the
             # order sources are visited in cannot matter; only the small
             # kernel needs node_order shuffled.
-            if negative_selection_range_schedule[n] < n_vertices:
-                to_node_order, source_ranks = _projection_order_and_source_ranks(
-                    head_embedding, tail_embedding, random_state
-                )
+            if scheduled_range < n_vertices:
+                if weighted is None:
+                    to_node_order, source_ranks = _projection_order_and_source_ranks(
+                        head_embedding, tail_embedding, random_state
+                    )
+                elif n == n_epochs - 1:
+                    # FFT draws directions at the start of the next epoch.
+                    # Match the final unused draw on the caller's RNG too.
+                    random_state.randn(dim)
             elif _new_key is not None and head_embedding.shape[0] > 1024:
                 # The radial-table kernel hashes full-range negatives; a new
                 # key gives the next epoch fresh negatives.
@@ -4010,6 +4175,15 @@ def optimize_layout_euclidean(
 
         if epochs_list is not None and n in epochs_list:
             embedding_list.append(head_embedding.copy())
+
+    if weighted is not None:
+        _fft_stats.update(
+            fft_epochs=weighted.uses,
+            fallback_epochs=weighted.fallbacks,
+            fallback_reasons=weighted.reasons,
+            peak_cells=weighted.mesh.peak_cells,
+            peak_bytes=weighted.mesh.peak_bytes,
+        )
 
     # Add the last embedding to the list as well
     if epochs_list is not None:
@@ -4345,7 +4519,9 @@ def optimize_layout_euclidean_coarse(
     scale = pow(min(negative_selection_range, n_vertices) / n_vertices, 0.75)
     if negative_sample_scale_adaptation_samples <= 0:
         # Without adaptation the kernels use the plain range correction.
-        scale = min(n_vertices, max(200, negative_selection_range)) / n_vertices
+        scale = _effective_negative_selection_range(
+            n_vertices, negative_selection_range
+        ) / n_vertices
     gamma32 = np.float32(gamma)
     if negative_selection_range >= n_vertices or (
         not small

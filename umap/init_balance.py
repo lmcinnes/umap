@@ -61,6 +61,7 @@ import numpy as np
 
 from umap.layouts import (
     SMALL_LAYOUT_ATTRACTION_SCALE,
+    _effective_negative_selection_range,
     resolve_negative_selection_range,
 )
 
@@ -105,8 +106,6 @@ BALANCE_PARAMS = {
     "repulsion_cap": 16.0,
 }
 
-# The kernels never use a hard-negative window of fewer points than this.
-_MIN_WINDOW = 200
 # At or below this many points the layout uses its small-input kernels.
 _SMALL_LAYOUT = 1024
 
@@ -145,7 +144,7 @@ def _layout_settings(
     if prune:
         graph = _prune_graph(graph, n_epochs, densmap)
     resolved = int(resolve_negative_selection_range(n, negative_selection_range))
-    window = int(min(n, max(_MIN_WINDOW, resolved)))
+    window = _effective_negative_selection_range(n, resolved)
     if negative_sample_scale is not None and negative_sample_scale >= 0.0:
         scale = float(negative_sample_scale)
     elif negative_sample_scale_adaptation_samples > 0:

@@ -507,6 +507,105 @@ An int gives the window as an absolute number of vertices. A float in
 (0, 1] gives it as a fraction of the vertices; ``1.0`` switches hard
 negatives off.
 
+``repulsion_method``
+~~~~~~~~~~~~~~~~~~~~
+
+UMAP uses ``repulsion_method="sampled"`` by default. For a 2D or 3D Euclidean
+embedding, you can opt into Adam with distance-weighted FFT repulsion.
+This also selects recursive initialization when ``init="auto"``.
+
+.. code-block:: python
+
+    from umap import UMAP
+
+    model = UMAP(repulsion_method="weighted_fft", random_state=42)
+    embedding = model.fit_transform(X)
+    print(model.fft_stats_["fft_epochs"], model.fft_stats_["fallback_epochs"])
+
+The FFT grid approximates the effect of selecting hard negatives.
+It gives nearby pairs more weight, normalizes the weights separately
+for each source, and multiplies each mean by the source's scheduled
+negative count. Adam still computes the attractive forces and updates
+its moments and positions as usual.
+
+The grid uses the selection range for the current epoch. The default
+schedule is constant within a fit. As with sampled Adam, the effective
+window has at least 200 candidates, up to the total population. Setting
+``negative_selection_range=1.0`` gives an unweighted global FFT. An
+integer ``1`` requests one candidate and is subject to the minimum.
+
+The radial weighting approximates a projection window by matching its
+average inclusion probability. It recalibrates every 20 epochs and
+whenever the window changes. It cannot reproduce all local variations
+in a rank window or the noise of individual negative draws. The
+``negative_sample_scale`` and ``negative_sample_scale_adaptation_samples``
+settings retain their Adam behavior.
+
+The automatic settings depend on the output dimension.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Output
+     - ``fft_grid_spacing=None``
+     - ``fft_interpolation="auto"``
+     - Nodes per point
+   * - 2D
+     - 0.1
+     - Quadratic
+     - 9
+   * - 3D
+     - 0.2
+     - Linear
+     - 8
+
+Spacing is measured in embedding coordinates. Smaller values require
+more memory. Both ``"linear"`` and ``"quadratic"`` are available in either
+dimension, and apply to both density deposition and force interpolation.
+Quadratic interpolation in 3D visits 27 nodes per point. It can improve
+accuracy at the cost of more work.
+
+.. code-block:: python
+
+    model = UMAP(
+        n_components=3,
+        repulsion_method="weighted_fft",
+        fft_interpolation="quadratic",
+        random_state=42,
+    )
+    embedding = model.fit_transform(X)
+    print(model.fft_stats_)
+
+These grid settings have no effect with sampled repulsion. FFT applies
+to the final layout in ``fit`` and to any re-embedding in ``update``.
+Recursive initialization and ``transform`` keep their usual algorithms.
+For a reproducible fit, set ``random_state``. This keeps approximate
+neighbor search single-threaded while the layout can use multiple
+workers. See :doc:`reproducibility` for details.
+
+Weighted FFT requires Adam and Euclidean or L2 output. It is incompatible
+with the compatibility layout, densMAP, UMATO, ParametricUMAP and
+``exclude_graph_neighbors=True``. You can still request ``output_dens=True``.
+
+Sampling can be faster for small datasets or widely dispersed layouts.
+At 1,024 layout vertices or fewer (after deduplication), UMAP uses
+sampled Adam. Larger fits can fall back to sampling for an epoch if
+the force parameters are unsupported, grid limits are exceeded or the
+interpolated mass or force is invalid. UMAP warns on the first fallback
+and retries the grid on subsequent epochs. It never crops the embedding
+or increases the requested spacing to make the grid fit.
+
+The padded grid is limited to 4,194,304 cells, with up to 32 MiB for
+private deposition grids. A separate 640 MiB limit applies to estimated
+FFT working memory. Total process memory also includes the input,
+graph, Adam state and other allocations.
+
+After a weighted FFT fit, ``fft_stats_`` reports the resolved
+``interpolation`` and ``grid_spacing``, counts in ``fft_epochs`` and
+``fallback_epochs``, and a ``fallback_reasons`` dictionary of counts.
+The idle first epoch is excluded. ``peak_cells`` includes padding and
+``peak_bytes`` estimates peak FFT working memory for the layout.
+
 ``exclude_graph_neighbors``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

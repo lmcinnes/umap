@@ -4,6 +4,7 @@
 from __future__ import print_function
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import inspect
 import locale
@@ -47,6 +48,8 @@ from umap.spectral import spectral_layout, tswspectral_layout
 from umap.layouts import (
     VERTEX_ORDER_MIN_SIZE,
     _atomic_fetch_add_at,
+    _new_fft_stats,
+    _validate_repulsion_method,
     hierarchy_vertex_order,
     optimize_layout_euclidean,
     rcm_vertex_order,
@@ -1350,6 +1353,7 @@ def fuzzy_simplicial_set(
     verbose=False,
     return_dists=None,
     compatibility_layout=True,
+    n_jobs=-1,
 ):
     """Given a set of data X, a neighborhood size, and a measure of distance
     compute the fuzzy simplicial set (here represented as a fuzzy graph in
@@ -1489,6 +1493,9 @@ def fuzzy_simplicial_set(
         uses the 0.6 nearest-neighbor settings and a parallel CSR kernel for
         the set operations.
 
+    n_jobs: int (optional, default -1)
+        Worker count for the neighbor search when neighbors are not provided.
+
     Returns
     -------
     fuzzy_simplicial_set: scipy.sparse matrix
@@ -1505,6 +1512,7 @@ def fuzzy_simplicial_set(
             metric_kwds,
             angular,
             random_state,
+            n_jobs=n_jobs,
             verbose=verbose,
             compatibility_layout=compatibility_layout,
             graph_only=True,
@@ -2058,12 +2066,26 @@ def _validate_recursive_init_kwds(recursive_init_kwds):
     return dict(recursive_init_kwds)
 
 
-def _resolve_layout_options(compatibility_layout, optimizer):
+@contextmanager
+def _numba_threads(n_jobs):
+    """Restore the caller's thread mask even if the graph or layout fails."""
+    original = numba.get_num_threads()
+    try:
+        if n_jobs is not None and n_jobs > 0:
+            numba.set_num_threads(n_jobs)
+        yield
+    finally:
+        numba.set_num_threads(original)
+
+
+def _resolve_layout_options(compatibility_layout, optimizer, repulsion_method="sampled"):
     """Resolve the effective ``(compatibility_layout, optimizer)`` pair.
 
     ``None`` values are resolved so that requesting a modern optimizer opts in
     to the modern pipeline, and otherwise the legacy (0.5.x) pipeline is used.
     """
+    if optimizer is None and repulsion_method == "weighted_fft":
+        optimizer = "adam"
     if optimizer is not None:
         validate_optimizer(optimizer)
     if compatibility_layout is None:
@@ -2120,6 +2142,9 @@ def simplicial_set_embedding(
     init_rescale="balance",
     init_scale_factor=1.0,
     recursive_init_kwds=None,
+    repulsion_method="sampled",
+    fft_interpolation="auto",
+    fft_grid_spacing=None,
 ):
     """Perform a fuzzy simplicial set embedding, using a specified
     initialisation method and then minimizing the fuzzy set cross entropy
@@ -2273,6 +2298,24 @@ def simplicial_set_embedding(
     tqdm_kwds: dict
         Key word arguments to be used by the tqdm progress bar.
 
+    repulsion_method: {"sampled", "weighted_fft"} (optional, default "sampled")
+        Select the source of repulsion for the final layout. "weighted_fft"
+        opts into Adam for a 2D or 3D Euclidean embedding and approximates the
+        hard-negative window mean on a grid. It follows the same selection
+        range and scale settings. Small inputs (at most 1,024 vertices),
+        grid overflow and unsupported force parameters use sampled Adam.
+        Transform and recursive initialization retain their usual sampling.
+        Requires densmap=False and exclude_graph_neighbors=False.
+
+    fft_interpolation: {"auto", "linear", "quadratic"} (optional, default "auto")
+        For weighted FFT, use two or three interpolation nodes per axis
+        for both density deposition and force evaluation. The automatic
+        choice is quadratic in 2D and linear in 3D.
+
+    fft_grid_spacing: float or None (optional, default None)
+        Weighted FFT grid spacing in embedding units. None uses 0.1 for
+        two dimensions and 0.2 for three.
+
     negative_selection_range: "auto", int or float (optional, default "auto")
         Modern optimizers only: size of the local window, in a random
         projection ordering of the embedding, from which hard negative samples
@@ -2302,9 +2345,21 @@ def simplicial_set_embedding(
         Auxiliary output returned with the embedding. When densMAP extension
         is turned on, this dictionary includes local radii in the original
         data (``rad_orig``) and in the embedding (``rad_emb``).
+        Weighted FFT adds ``fft_stats`` with the resolved grid settings,
+        epoch counts, fallback reasons and peak grid usage.
     """
     compatibility_layout, optimizer = _resolve_layout_options(
-        compatibility_layout, optimizer
+        compatibility_layout, optimizer, repulsion_method
+    )
+    _validate_repulsion_method(
+        repulsion_method,
+        optimizer,
+        n_components,
+        euclidean_output,
+        densmap,
+        exclude_graph_neighbors,
+        fft_interpolation,
+        fft_grid_spacing,
     )
     legacy_optimizer = optimizer == "compatibility"
     if isinstance(init, str) and init == "auto":
@@ -2337,10 +2392,15 @@ def simplicial_set_embedding(
     # If n_epoch is a list, get the maximum epoch to reach
     n_epochs_max = max(n_epochs) if isinstance(n_epochs, list) else n_epochs
 
+    aux_data = {}
+    if repulsion_method == "weighted_fft":
+        aux_data["fft_stats"] = _new_fft_stats(
+            n_components, fft_interpolation, fft_grid_spacing
+        )
+
     if graph.nnz == 0:
         # Every vertex is isolated, so there is no layout to optimize.
         embedding = np.full((n_vertices, n_components), np.nan, dtype=np.float32)
-        aux_data = {}
         if isinstance(n_epochs, list):
             aux_data["embedding_list"] = [embedding.copy() for _ in n_epochs]
         if output_dens:
@@ -2447,7 +2507,6 @@ def simplicial_set_embedding(
 
     epochs_per_sample = make_epochs_per_sample(graph.data, n_epochs_max)
     rng_state = random_state.randint(INT32_MIN, INT32_MAX, 3).astype(np.int64)
-    aux_data = {}
 
     if densmap or output_dens:
         if verbose:
@@ -2615,6 +2674,10 @@ def simplicial_set_embedding(
                 densmap=densmap,
                 _enable_radial_tables=True,
                 _vertex_order=vertex_order,
+                repulsion_method=repulsion_method,
+                fft_interpolation=fft_interpolation,
+                fft_grid_spacing=fft_grid_spacing,
+                _fft_stats=aux_data.get("fft_stats"),
             )
 
     else:
@@ -2695,6 +2758,7 @@ def simplicial_set_embedding(
             {},
             False,
             random_state,
+            n_jobs=1 if repulsion_method == "weighted_fft" and not parallel else -1,
             verbose=verbose,
             compatibility_layout=compatibility_layout,
             graph_only=True,
@@ -3031,7 +3095,9 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
 
     n_jobs: int (optional, default -1)
         The number of parallel jobs to run when performing nearest-neighbor
-        search. A value of -1 uses all available cores.
+        search. A value of -1 uses all available cores. Seeded weighted FFT
+        fits use one worker for approximate neighbor search to keep the
+        graph reproducible. The layout still honors n_jobs.
 
     nearest_neighbor_backend: string (optional, default "auto")
         Backend used for approximate nearest-neighbor construction. Valid values
@@ -3234,6 +3300,24 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         while still optimizing in parallel. With
         ``compatibility_layout=True`` only 'compatibility' (or None) is valid.
 
+    repulsion_method: {"sampled", "weighted_fft"} (optional, default "sampled")
+        Select the source of repulsion for the final layout. "weighted_fft"
+        opts into Adam for a 2D or 3D Euclidean embedding and approximates the
+        hard-negative window mean on a grid. It follows the same selection
+        range and scale settings. Small inputs (at most 1,024 vertices),
+        grid overflow and unsupported force parameters use sampled Adam.
+        Transform and recursive initialization retain their usual sampling.
+        Requires densmap=False, umato=False and exclude_graph_neighbors=False.
+
+    fft_interpolation: {"auto", "linear", "quadratic"} (optional, default "auto")
+        For weighted FFT, use two or three interpolation nodes per axis
+        for both density deposition and force evaluation. The automatic
+        choice is quadratic in 2D and linear in 3D.
+
+    fft_grid_spacing: float or None (optional, default None)
+        Weighted FFT grid spacing in embedding units. None uses 0.1 for
+        two dimensions and 0.2 for three.
+
     negative_selection_range: "auto", int or float (optional, default "auto")
         Modern optimizers only. When this window is smaller than the dataset,
         negative samples are drawn from a window of this many points in a
@@ -3337,6 +3421,13 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         at the different epochs specified in that list. Each array in the list
         has shape (n_samples, n_components).
 
+    fft_stats_: dict
+        Available when weighted FFT is requested. Contains ``interpolation``,
+        ``grid_spacing``, ``fft_epochs``, ``fallback_epochs``, counts by reason
+        in ``fallback_reasons``, ``peak_cells`` including FFT padding, and
+        estimated peak FFT working memory in ``peak_bytes``. Counts exclude
+        the idle first epoch and refer to the most recent layout.
+
     graph_: csr_matrix
         The fuzzy simplicial set graph constructed from the input data.
 
@@ -3409,6 +3500,9 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         umato=False,
         umato_n_hubs=None,
         umato_global_epochs=None,
+        repulsion_method="sampled",
+        fft_interpolation="auto",
+        fft_grid_spacing=None,
     ):
         self.n_neighbors = n_neighbors
         self.metric = metric
@@ -3451,6 +3545,9 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         self.precomputed_knn = precomputed_knn
         self.compatibility_layout = compatibility_layout
 
+        self.repulsion_method = repulsion_method
+        self.fft_interpolation = fft_interpolation
+        self.fft_grid_spacing = fft_grid_spacing
         self.negative_selection_range = negative_selection_range
         self.negative_sample_scale = negative_sample_scale
         self.exclude_graph_neighbors = exclude_graph_neighbors
@@ -3482,8 +3579,10 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         ``_optimizer`` and ``_init`` so that the public parameters are never
         modified (as required by scikit-learn's estimator API).
         """
-        if self.compatibility_layout is None and (
-            self.optimizer not in MODERN_OPTIMIZERS
+        if (
+            self.compatibility_layout is None
+            and self.optimizer not in MODERN_OPTIMIZERS
+            and self.repulsion_method == "sampled"
         ):
             message = (
                 UMATO_COMPATIBILITY_LAYOUT_DEFAULT_WARNING
@@ -3492,7 +3591,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             )
             warn(message, FutureWarning, stacklevel=4)
         compatibility_layout, optimizer = _resolve_layout_options(
-            self.compatibility_layout, self.optimizer
+            self.compatibility_layout, self.optimizer, self.repulsion_method
         )
 
         if isinstance(self.init, str) and self.init == "auto":
@@ -3537,6 +3636,18 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             raise ValueError("set_op_mix_ratio must be between 0.0 and 1.0")
         if self.repulsion_strength < 0.0:
             raise ValueError("repulsion_strength cannot be negative")
+        _validate_repulsion_method(
+            self.repulsion_method,
+            self._optimizer,
+            self.n_components,
+            self.output_metric in ("euclidean", "l2"),
+            self.densmap,
+            self.exclude_graph_neighbors,
+            self.fft_interpolation,
+            self.fft_grid_spacing,
+        )
+        if self.umato and self.repulsion_method == "weighted_fft":
+            raise ValueError("repulsion_method='weighted_fft' requires umato=False")
         resolve_negative_selection_range(1, self.negative_selection_range)
         if self.negative_sample_scale is not None and self.negative_sample_scale < 0.0:
             raise ValueError("negative_sample_scale cannot be negative")
@@ -3881,6 +3992,15 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             from umap.umato import validate_umato_parameters
 
             validate_umato_parameters(self)
+
+    def _seeded_fft(self):
+        # Approximate neighbors can depend on the worker split before
+        # optimization even starts. Keep seeded FFT graph inputs stable.
+        return (
+            self.repulsion_method == "weighted_fft"
+            and self.random_state is not None
+            and self.transform_mode == "embedding"
+        )
 
     def _nn_metric(self):
         named = (
@@ -4269,13 +4389,8 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         if self.verbose:
             print(str(self))
 
-        original_n_threads = numba.get_num_threads()
-        try:
-            if self.n_jobs is not None and self.n_jobs > 0:
-                numba.set_num_threads(self.n_jobs)
+        with _numba_threads(self.n_jobs):
             self._fit_data(X, y, init, ensure_all_finite, **kwargs)
-        finally:
-            numba.set_num_threads(original_n_threads)
 
         self._input_hash = _input_data_hash(self._raw_data, self.n_jobs)
         self._input_hash_algorithm = _INPUT_HASH_ALGORITHM
@@ -4293,6 +4408,13 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         # A refit may switch from approximate search to exact distances.
         for name in ("_knn_search_index", "_knn_indices", "_knn_dists"):
             self.__dict__.pop(name, None)
+
+        self.__dict__.pop("fft_stats_", None)
+        if self.repulsion_method == "weighted_fft":
+            # A graph-only fit or single unique row never enters the layout.
+            self.fft_stats_ = _new_fft_stats(
+                self.n_components, self.fft_interpolation, self.fft_grid_spacing
+            )
 
         # Check if we should unique the data
         # We've already ensured that we aren't in the precomputed case
@@ -4575,7 +4697,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     random_state,
                     self.low_memory,
                     use_pynndescent=True,
-                    n_jobs=self.n_jobs,
+                    n_jobs=1 if self._seeded_fft() else self.n_jobs,
                     verbose=self.verbose,
                     compatibility_layout=self._compatibility_layout,
                     nearest_neighbor_backend=self.nearest_neighbor_backend,
@@ -4754,6 +4876,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                         1.0,
                         False,
                         compatibility_layout=self._compatibility_layout,
+                        n_jobs=1 if self._seeded_fft() else -1,
                     )
                 # product = self.graph_.multiply(target_graph)
                 # # self.graph_ = 0.99 * product + 0.01 * (self.graph_ +
@@ -4838,7 +4961,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             return umato_fit_embed_data(
                 self, X, n_epochs, init, random_state, **self._layout_kwds(), **kwargs
             )
-        return simplicial_set_embedding(
+        embedding, aux_data = simplicial_set_embedding(
             X,
             self.graph_,
             self.n_components,
@@ -4863,12 +4986,18 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             tqdm_kwds=self.tqdm_kwds,
             **self._layout_kwds(),
         )
+        if "fft_stats" in aux_data:
+            self.fft_stats_ = aux_data["fft_stats"]
+        return embedding, aux_data
 
     def _layout_kwds(self):
         """Layout options forwarded to ``simplicial_set_embedding``."""
         return dict(
             compatibility_layout=self._compatibility_layout,
             optimizer=self._optimizer,
+            repulsion_method=self.repulsion_method,
+            fft_interpolation=self.fft_interpolation,
+            fft_grid_spacing=self.fft_grid_spacing,
             negative_selection_range=self.negative_selection_range,
             negative_sample_scale=self.negative_sample_scale,
             exclude_graph_neighbors=self.exclude_graph_neighbors,
@@ -5620,9 +5749,12 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
 
         new_vertices = fit_data.shape[0] > original_size
         if new_vertices:
-            knn_indices = self._update_graph(
-                fit_data, X, random_state, ensure_all_finite
-            )
+            # NNDescent.update uses the active Numba mask, even if its
+            # constructor received n_jobs=1.
+            with _numba_threads(1 if self._seeded_fft() else -1):
+                knn_indices = self._update_graph(
+                    fit_data, X, random_state, ensure_all_finite
+                )
             if self.densmap or self.output_dens:
                 self._densmap_kwds["graph_dists"] = self.graph_dists_
 
@@ -5649,9 +5781,13 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     if self.n_epochs_list is not None
                     else self.n_epochs
                 )
-                embedding, aux_data = self._fit_embed_data(
-                    fit_data, 0 if epochs is None else epochs, init, random_state
-                )
+                # fit() already scopes Numba threads. An update re-enters
+                # the final layout directly, including its SciPy FFT workers.
+                jobs = self.n_jobs if self.repulsion_method == "weighted_fft" else -1
+                with _numba_threads(jobs):
+                    embedding, aux_data = self._fit_embed_data(
+                        fit_data, 0 if epochs is None else epochs, init, random_state
+                    )
                 embedding[np.asarray(self.graph_.sum(axis=1)).ravel() == 0] = np.nan
                 if self.n_epochs_list is not None:
                     self.embedding_list_ = [
@@ -5748,7 +5884,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     random_state,
                     self.low_memory,
                     use_pynndescent=True,
-                    n_jobs=self.n_jobs,
+                    n_jobs=1 if self._seeded_fft() else self.n_jobs,
                     verbose=self.verbose,
                     compatibility_layout=self._compatibility_layout,
                     nearest_neighbor_backend=self.nearest_neighbor_backend,

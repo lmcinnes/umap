@@ -98,6 +98,8 @@ class ParametricUMAP(UMAP):
             additional arguments for model.fit (like callbacks), by default {}
         """
         super().__init__(**kwargs)
+        if self.repulsion_method != "sampled":
+            raise ValueError("ParametricUMAP only supports repulsion_method='sampled'")
 
         # add to network
         self.dims = dims  # if this is an image, we should reshape for network

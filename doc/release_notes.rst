@@ -6,6 +6,12 @@ Some notes on new features in various releases
 Changes since 0.6.0
 -------------------
 
+* ``repulsion_method="weighted_fft"`` enables grid-based repulsion for Adam
+  in 2D and 3D Euclidean layouts. Automatic interpolation uses quadratic
+  in 2D and linear in 3D. The fitted ``fft_stats_`` attribute reports grid
+  use and any fallback to sampled Adam. Seeded fits use a single worker
+  for approximate neighbor search and a reproducible parallel layout.
+  Sampled repulsion remains the default. See :doc:`optimizers`.
 * With ``compatibility_layout=False``, UMAP tunes the optional RINND graph
   build for dense Euclidean and cosine data and uses RINND for supported
   sparse inputs when available. See :doc:`performance` for details.
