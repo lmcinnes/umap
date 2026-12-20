@@ -68,6 +68,30 @@ def test_inverse_transform_with_unique_matches_deduplicated_fit():
     np.testing.assert_allclose(result, dedup_model.inverse_transform(query))
 
 
+def test_inverse_transform_skips_disconnected_vertices():
+    # A point further than disconnection_distance from everything else gets a
+    # NaN embedding, and the Delaunay triangulation used to fail on it.
+    rng = np.random.default_rng(0)
+    blob = 0.3 * rng.normal(size=(300, 5))
+    outlier = np.array([[5.0, 0.0, 0.0, 0.0, 0.0]])
+    data = np.vstack([blob, outlier]).astype(np.float32)
+    model = UMAP(
+        n_neighbors=10,
+        disconnection_distance=4.0,
+        n_epochs=30,
+        random_state=42,
+        transform_seed=42,
+    ).fit(data)
+    assert np.isnan(model.embedding_[-1]).all()
+    assert np.isfinite(model.embedding_[:-1]).all()
+
+    result = model.inverse_transform(model.embedding_[:10])
+
+    assert np.isfinite(result).all()
+    # The points come from the blob, not from the disconnected outlier
+    assert np.abs(result).max() < 2.0
+
+
 def test_inverse_transform_on_a_line():
     data, _ = make_blobs(n_samples=80, n_features=4, random_state=42)
     model = UMAP(n_components=1, n_epochs=30, random_state=42).fit(data)
