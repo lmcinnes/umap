@@ -205,6 +205,15 @@ def test_umap_bad_matrix_init(nn_data):
         u.fit(nn_data)
 
 
+@pytest.mark.parametrize("integer_type", [np.int32, np.int64, np.uint16])
+def test_umap_numpy_integer_n_epochs(nn_data, integer_type):
+    """A NumPy integer, as from np.arange in a parameter search, is accepted."""
+    data = nn_data[:50]
+    expected = UMAP(n_epochs=11, random_state=42).fit_transform(data)
+    result = UMAP(n_epochs=integer_type(11), random_state=42).fit_transform(data)
+    np.testing.assert_allclose(result, expected)
+
+
 def test_umap_negative_n_epochs(nn_data):
     u = UMAP(n_epochs=-2)
     with pytest.raises(ValueError):
