@@ -112,11 +112,16 @@ def test_contrastive_trustworthiness_on_iris(iris):
         random_state=42,
         n_epochs=100,
     ).fit(iris.data[:, 2:])
+    graph1 = iris_model1.graph_.copy()
+    graph2 = iris_model2.graph_.copy()
     embedding = (iris_model1 - iris_model2).embedding_
     trust = trustworthiness(iris.data, embedding, n_neighbors=10)
     assert (
         trust >= 0.75
     ), "Insufficiently trustworthy embedding for" "iris dataset: {}".format(trust)
+    # Taking the difference must leave both fitted models as they were.
+    assert (iris_model1.graph_ != graph1).nnz == 0
+    assert (iris_model2.graph_ != graph2).nnz == 0
 
 
 @pytest.mark.parametrize("op", [operator.mul, operator.add, operator.sub])
