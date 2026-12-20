@@ -5416,54 +5416,68 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             fit_sigmas = fit_sigmas[connected]
             fit_rhos = fit_rhos[connected]
 
-        # build Delaunay complex (Does this not assume a roughly euclidean output metric)?
-        deltri = scipy.spatial.Delaunay(
-            fit_embedding, incremental=True, qhull_options="QJ"
-        )
-        simplex_indices = deltri.find_simplex(X)
-        outside_hull = simplex_indices < 0
-        start_vertices = np.empty(X.shape[0], dtype=np.int32)
-        start_vertices[~outside_hull] = deltri.simplices[
-            simplex_indices[~outside_hull], 0
-        ]
+        min_vertices = min(fit_data.shape[-1], fit_data.shape[0])
+        if X.shape[1] == 1:
+            # Qhull requires at least two dimensions. On a line, all k nearest
+            # vertices can lie on one side, so consider up to k on each side.
+            coordinates = check_array(fit_embedding, ensure_min_samples=2)[:, 0]
+            order = np.argsort(coordinates, kind="stable")
+            positions = coordinates[order]
+            query = X[:, 0]
+            outside_hull = (query < positions[0]) | (query > positions[-1])
+            neighborhood = [
+                order[max(0, i - min_vertices) : i + min_vertices]
+                for i in np.searchsorted(positions, query)
+            ]
+        else:
+            deltri = scipy.spatial.Delaunay(
+                fit_embedding, incremental=True, qhull_options="QJ"
+            )
+            simplex_indices = deltri.find_simplex(X)
+            outside_hull = simplex_indices < 0
+            start_vertices = np.empty(X.shape[0], dtype=np.int32)
+            start_vertices[~outside_hull] = deltri.simplices[
+                simplex_indices[~outside_hull], 0
+            ]
+            if np.any(outside_hull):
+                # ``find_simplex`` returns -1 outside the convex hull. Indexing the
+                # simplices array with that value silently selected an unrelated
+                # final simplex. Use the nearest embedded vertex as a deterministic
+                # extrapolation seed instead.
+                embedding = fit_embedding.astype(np.float32, copy=False)
+                for query_index in np.flatnonzero(outside_hull):
+                    displacement = embedding - X[query_index]
+                    start_vertices[query_index] = np.argmin(
+                        np.sum(displacement * displacement, axis=1)
+                    )
+            n_embed = fit_embedding.shape[0]
+            simplices = deltri.simplices
+            k = simplices.shape[1]
+            n_s = simplices.shape[0]
+            # All (vertex_a, vertex_b) pairs within each simplex — k² pairs × n_simplices
+            rows = np.empty(n_s * k * k, dtype=np.int32)
+            cols = np.empty(n_s * k * k, dtype=np.int32)
+            for a in range(k):
+                for b in range(k):
+                    off = (a * k + b) * n_s
+                    rows[off : off + n_s] = simplices[:, a]
+                    cols[off : off + n_s] = simplices[:, b]
+            adjmat = scipy.sparse.csr_matrix(
+                (np.ones(n_s * k * k, dtype=np.int8), (rows, cols)),
+                shape=(n_embed, n_embed),
+            )
+
+            neighborhood = [
+                breadth_first_search(adjmat, vertex, min_vertices=min_vertices)
+                for vertex in start_vertices
+            ]
+
         if np.any(outside_hull):
-            # ``find_simplex`` returns -1 outside the convex hull. Indexing the
-            # simplices array with that value silently selected an unrelated
-            # final simplex. Use the nearest embedded vertex as a deterministic
-            # extrapolation seed instead.
-            embedding = fit_embedding.astype(np.float32, copy=False)
-            for query_index in np.flatnonzero(outside_hull):
-                displacement = embedding - X[query_index]
-                start_vertices[query_index] = np.argmin(
-                    np.sum(displacement * displacement, axis=1)
-                )
             warn(
                 f"{np.sum(outside_hull)} inverse-transform point(s) lie outside "
                 "the embedding convex hull; using nearest-vertex extrapolation."
             )
-        n_embed = fit_embedding.shape[0]
-        simplices = deltri.simplices
-        k = simplices.shape[1]
-        n_s = simplices.shape[0]
-        # All (vertex_a, vertex_b) pairs within each simplex — k² pairs × n_simplices
-        rows = np.empty(n_s * k * k, dtype=np.int32)
-        cols = np.empty(n_s * k * k, dtype=np.int32)
-        for a in range(k):
-            for b in range(k):
-                off = (a * k + b) * n_s
-                rows[off : off + n_s] = simplices[:, a]
-                cols[off : off + n_s] = simplices[:, b]
-        adjmat = scipy.sparse.csr_matrix(
-            (np.ones(n_s * k * k, dtype=np.int8), (rows, cols)),
-            shape=(n_embed, n_embed),
-        )
 
-        min_vertices = min(fit_data.shape[-1], fit_data.shape[0])
-
-        neighborhood = [
-            breadth_first_search(adjmat, vertex, min_vertices=min_vertices)
-            for vertex in start_vertices
-        ]
         if callable(self.output_metric):
             # need to create another numba.jit-able wrapper for callable
             # output_metrics that return a tuple (already checked that it does
