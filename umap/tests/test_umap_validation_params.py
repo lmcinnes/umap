@@ -31,12 +31,21 @@ def test_umap_too_large_op(nn_data):
 
 def test_umap_bad_too_large_min_dist(nn_data):
     u = UMAP(min_dist=2.0)
-    # a RuntimeWarning about division by zero in a,b curve fitting is expected
-    # caught and ignored for this test
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", category=RuntimeWarning)
-        with pytest.raises(ValueError):
-            u.fit(nn_data)
+    with pytest.raises(ValueError):
+        u.fit(nn_data)
+
+
+@pytest.mark.parametrize(
+    "params, message",
+    [
+        ({"min_dist": "0.01"}, "min_dist must be a real number"),
+        ({"n_neighbors": "5"}, "n_neighbors must be an integer"),
+        ({"n_neighbors": 2.5}, "n_neighbors must be an integer"),
+    ],
+)
+def test_umap_invalid_parameter_type(nn_data, params, message):
+    with pytest.raises(ValueError, match=message):
+        UMAP(**params).fit(nn_data)
 
 
 def test_umap_negative_min_dist(nn_data):
