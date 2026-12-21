@@ -89,7 +89,7 @@ parallelization and speed up the calculations.
 Using a precomputed_knn we have cut the computation time in half!
 Observe that half of our n_neighbors values are relatively small. If
 instead, we had had a higher distribution of values, the time savings
-would have been even greater. Additionaly, we could've saved even more
+would have been even greater. Additionally, we could've saved even more
 time by first computing UMAP normally with an *n_neighbors* value of 250
 and then extracting the k-nn graph from that UMAP object.
 
@@ -228,8 +228,8 @@ random seed.
     fig, ax = plt.subplots(1, 2, figsize=(13,7))
     umap.plot.points(knn_umap, labels=synthetic_labels, ax=ax[0], theme='green')
     umap.plot.points(knn_umap2, labels=synthetic_labels, ax=ax[1], theme='green')
-    ax[0].set_title("Precomuted knn 1st run", size=16)
-    ax[1].set_title("Precomuted knn 2nd run", size=16)
+    ax[0].set_title("Precomputed knn 1st run", size=16)
+    ax[1].set_title("Precomputed knn 2nd run", size=16)
     plt.show()
     
     print("\033[1m"+"Are the embeddings for knn_umap and knn_umap2 the same?\033[0m")
@@ -279,8 +279,8 @@ In contrast, if these differ, we can’t guarantee the same result.
     fig, ax = plt.subplots(1, 2, figsize=(13,7))
     umap.plot.points(knn_umap3, labels=synthetic_labels, ax=ax[0], theme='green')
     umap.plot.points(knn_umap4, labels=synthetic_labels, ax=ax[1], theme='green')
-    ax[0].set_title("Precomuted knn; different knn n_neighbors", size=16)
-    ax[1].set_title("Precomuted knn; different random_seed", size=16)
+    ax[0].set_title("Precomputed knn; different knn n_neighbors", size=16)
+    ax[1].set_title("Precomputed knn; different random_seed", size=16)
     plt.show()
     
     print("\033[1m"+"Are the embeddings for knn_umap and knn_umap3 the same?\033[0m")
@@ -311,13 +311,13 @@ Reproducing normal UMAP with precomputed_knn
 With some extra considerations, we can also reproduce
 precomputed_knn results with normal UMAP and vice-versa. As in
 the previous case, we must keep in mind that the k-nn graphs have to be
-same. Additionaly, we also must consider how UMAP uses the *random_seed*
+same. Additionally, we also must consider how UMAP uses the *random_seed*
 that we provide it.
 
 If you provide UMAP a *random_seed*, it converts it into an
 *np.random.RandomState* (RNG). This RNG is then used to fix the state
 for all the relevant steps in the algorithm. The important thing to
-note, is that the RNG is mutated everytime it’s used. So, if we want to
+note, is that the RNG is mutated every time it’s used. So, if we want to
 reproduce results with precomputed_knn we’ll have to mimic how UMAP 
 manipulates the RNG when calling the *fit()* function.
 
@@ -325,7 +325,7 @@ For more information on random states and their behavior, please refer to
 `[1] <https://scikit-learn.org/dev/common_pitfalls.html#randomness>`__.
 
 We’ll look at one example of how this can be accomplished. Other cases
-can be easily infered from this. Using the same random blobs as before,
+can be easily inferred from this. Using the same random blobs as before,
 we seek to run UMAP normally and then reproduce the results with a
 precomputed_knn. To accomplish this, we have to create a new k-nn graph
 using the *nearest_neighbors()* function in the same way that
@@ -372,7 +372,7 @@ obtain the same results.
     umap.plot.points(normal_umap, labels=synthetic_labels, ax=ax[0], theme='green')
     umap.plot.points(knn_umap5, labels=synthetic_labels, ax=ax[1], theme='green')
     ax[0].set_title("Normal UMAP", size=16)
-    ax[1].set_title("Precomuted knn UMAP", size=16)
+    ax[1].set_title("Precomputed knn UMAP", size=16)
     plt.show()
     
     print("\033[1m"+"Are the embeddings for normal_umap and knn_umap5 the same?\033[0m")
