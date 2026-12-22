@@ -159,9 +159,8 @@ def general_sset_intersection(
 
     left_min = max(data1.min() / 2.0, 1.0e-8)
     if right_complement:
-        right_min = min(
-            max((1.0 - data2).min() / 2.0, 1.0e-8), 1e-4
-        )  # All right vals may be large!
+        # Edges missing from the right set have membership 0, so 1 in the complement
+        right_min = 1.0
     else:
         right_min = min(
             max(data2.min() / 2.0, 1.0e-8), 1e-4

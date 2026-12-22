@@ -1,6 +1,9 @@
 import operator
 
+import numpy as np
+import scipy.sparse
 from umap import UMAP
+from umap.umap_ import general_simplicial_set_intersection
 import pytest
 
 try:
@@ -132,3 +135,20 @@ def test_composite_densmap_models(iris, op):
     assert combined.embedding_.shape == (iris.data.shape[0], 2)
     assert not combined.densmap
     assert not combined.output_dens
+
+
+def test_set_difference_keeps_edges_missing_from_right():
+    # Node 0 has three edges on the left: missing, weak and strong on the right.
+    left = np.zeros((4, 4), dtype=np.float32)
+    left[0, 1:] = left[1:, 0] = 0.8
+    right = np.zeros((4, 4), dtype=np.float32)
+    right[0, 2:] = right[2:, 0] = [0.1, 0.9]
+
+    result = general_simplicial_set_intersection(
+        scipy.sparse.csr_matrix(left),
+        scipy.sparse.csr_matrix(right),
+        weight=0.5,
+        right_complement=True,
+    )
+
+    np.testing.assert_allclose(result.toarray(), left * (1.0 - right), rtol=1e-5)
