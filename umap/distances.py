@@ -1179,6 +1179,8 @@ def get_discrete_params(data, metric):
     elif metric == "count":
         min_count = scipy.stats.tmin(data)
         max_count = scipy.stats.tmax(data)
+        if min_count == max_count:
+            return {"poisson_lambda": float(min_count), "normalisation": 1.0}
         lambda_ = scipy.stats.tmean(data)
         normalisation = count_distance(min_count, max_count, poisson_lambda=lambda_)
         return {
@@ -1224,6 +1226,9 @@ def ordinal_distance(x, y, support_size=1.0):
 
 @numba.njit()
 def count_distance(x, y, poisson_lambda=1.0, normalisation=1.0):
+    if x == y:
+        return 0.0
+
     lo = int(min(x, y))
     hi = int(max(x, y))
 

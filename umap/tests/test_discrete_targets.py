@@ -2,7 +2,12 @@ import numpy as np
 import pytest
 
 from umap import UMAP
-from umap.distances import get_discrete_params, levenshtein, ordinal_distance
+from umap.distances import (
+    count_distance,
+    get_discrete_params,
+    levenshtein,
+    ordinal_distance,
+)
 
 
 @pytest.mark.parametrize("dtype", [np.int32, np.float32, np.float64])
@@ -20,12 +25,29 @@ def test_nonconstant_ordinal_target_scale(dtype):
     assert ordinal_distance(target[0], target[-1], **params) == 2.0
 
 
+@pytest.mark.parametrize("value", [0, 3, 12, np.int8(127), np.uint64(2**64 - 1)])
+def test_constant_count_target_distance(value):
+    target = np.array([value, value])
+    params = get_discrete_params(target, "count")
+    assert count_distance(*target, **params) == 0.0
+    assert params == {"poisson_lambda": float(value), "normalisation": 1.0}
+
+
+def test_nonconstant_count_target_scale():
+    target = np.array([0, 1])
+    params = get_discrete_params(target, "count")
+    assert params == {"poisson_lambda": 0.5, "normalisation": -0.25}
+    assert count_distance(*target, **params) == 2.0
+
+
 @pytest.mark.parametrize(
     "target_metric,dtype,value",
     [
         ("ordinal", np.int32, 7),
         ("ordinal", np.float32, 7),
         ("ordinal", np.float64, 7),
+        ("count", np.int32, 0),
+        ("count", np.int64, 3),
         ("string", str, ""),
     ],
 )
