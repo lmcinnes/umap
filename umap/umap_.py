@@ -5173,7 +5173,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         # Training points that were disconnected in fit have NaN coordinates;
         # averaging them in would make the new point NaN as well.
         if self.transform_mode == "embedding":
-            nan_rows = ~np.all(np.isfinite(self.embedding_), axis=1)
+            nan_rows = ~np.all(np.isfinite(self.embedding_[reference_rows]), axis=1)
             if nan_rows.any():
                 disconnected |= (indices >= 0) & nan_rows[np.maximum(indices, 0)]
         indices[disconnected] = -1
