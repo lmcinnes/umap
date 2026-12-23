@@ -310,6 +310,12 @@ def sparse_bray_curtis(ind1, data1, ind2, data2):  # pragma: no cover
 
 @numba.njit()
 def sparse_jaccard(ind1, data1, ind2, data2):
+    # Explicit zeros in CSR rows are absent features, just like implicit zeros.
+    if np.count_nonzero(data1) != data1.size:
+        ind1 = ind1[data1 != 0]
+    if np.count_nonzero(data2) != data2.size:
+        ind2 = ind2[data2 != 0]
+
     num_non_zero = arr_union(ind1, ind2).shape[0]
     num_equal = arr_intersect(ind1, ind2).shape[0]
 
