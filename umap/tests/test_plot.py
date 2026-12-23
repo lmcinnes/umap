@@ -90,3 +90,33 @@ def test_nhood_search_uses_model_metric(metric, sparse_input):
     np.testing.assert_allclose(
         dists, np.take_along_axis(true_dmat, true_indices, axis=1), atol=1e-5
     )
+
+
+@plot_only
+def test_datashade_values_keep_colormap_position_with_empty_bins():
+    import matplotlib.pyplot as plt
+    from umap import plot as umap_plot
+
+    # 400 distinct values (so the binned branch is used) that leave most of
+    # the 256 bins empty: everything is in [0, 0.2] or [0.9, 1.0].
+    n = 400
+    points = np.column_stack([np.linspace(0, 10, n), np.tile([0.0, 10.0], n // 2)])
+    values = np.concatenate([np.linspace(0, 0.2, 300), np.linspace(0.9, 1.0, 100)])
+
+    image = umap_plot._datashade_points(
+        points, values=values, cmap="viridis", background=None, width=400, height=50
+    )
+    pixels = np.asarray(image.data)
+    drawn = (pixels >> 24) != 0  # pixels without points are fully transparent
+    drawn_columns = np.nonzero(drawn.any(axis=0))[0]
+
+    def rgb(column):
+        pixel = int(pixels[:, column][drawn[:, column]][0])
+        return (pixel & 0xFF, (pixel >> 8) & 0xFF, (pixel >> 16) & 0xFF)
+
+    def cmap_rgb(position):
+        return tuple(int(round(c * 255)) for c in plt.get_cmap("viridis")(position)[:3])
+
+    # The smallest value sits at the left edge, the largest at the right edge
+    assert rgb(drawn_columns[0]) == cmap_rgb(0.0)
+    assert rgb(drawn_columns[-1]) == cmap_rgb(1.0)

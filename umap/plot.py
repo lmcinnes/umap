@@ -354,8 +354,12 @@ def _datashade_points(
         if unique_values.shape[0] >= 256:
             min_val, max_val = np.min(values), np.max(values)
             bin_size = (max_val - min_val) / 255.0
+            # Declare all 256 bins as categories: datashader matches the list
+            # of colors below to the categories by position, so bins that no
+            # value falls into must still take up their slot.
             data["val_cat"] = pd.Categorical(
-                np.round((values - min_val) / bin_size).astype(np.int16)
+                np.round((values - min_val) / bin_size).astype(np.int16),
+                categories=np.arange(256, dtype=np.int16),
             )
             aggregation = canvas.points(data, "x", "y", agg=ds.count_cat("val_cat"))
             color_key = _to_hex(plt.get_cmap(cmap)(np.linspace(0, 1, 256)))
