@@ -376,6 +376,25 @@ def test_sparse_braycurtis(sparse_spatial_data):
 # ---------------------------
 
 
+@pytest.mark.parametrize(
+    "x, y",
+    [
+        ([1, 0], [1, 0]),
+        ([1, 0], [0, 1]),
+        ([0, 0], [0, 0]),
+        ([0, 2], [1, -1]),
+    ],
+)
+def test_sparse_jaccard_explicit_zeros(x, y):
+    x = np.array(x, dtype=np.float32)
+    y = np.array(y, dtype=np.float32)
+    indices = np.arange(len(x), dtype=np.int32)
+    expected = dist.jaccard(x, y)
+    assert spdist.sparse_jaccard(indices, x, indices, y) == expected
+    nonzero = y != 0
+    assert spdist.sparse_jaccard(indices, x, indices[nonzero], y[nonzero]) == expected
+
+
 def test_sparse_jaccard(sparse_binary_data):
     sparse_binary_check("jaccard", sparse_binary_data)
 
@@ -898,7 +917,7 @@ def test_count_params_finite_with_zero_counts():
     params = dist.get_discrete_params(counts, "count")
     assert np.isfinite(params["normalisation"])
     assert params["normalisation"] != 0.0
-    
+
 
 def test_umap_metric_docs_cover_builtin_metrics_and_kwds():
     import pynndescent.distances as pynn_dist
@@ -923,7 +942,9 @@ def test_umap_metric_docs_cover_builtin_metrics_and_kwds():
     for metric_name in builtin_metrics + ["precomputed"]:
         assert metric_name in UMAP.__doc__, f"{metric_name} missing from UMAP docstring"
     for kwarg in ("vinv", "sigma", "w", "p", "z", "cost", "max_iter", "regularization"):
-        assert f"{kwarg}" in UMAP.__doc__, f"metric_kwds key {kwarg} missing from UMAP docstring"
+        assert (
+            f"{kwarg}" in UMAP.__doc__
+        ), f"metric_kwds key {kwarg} missing from UMAP docstring"
 
     for metric_name in shared_nn_metrics + ["precomputed"]:
         assert (
