@@ -595,6 +595,139 @@ def test_umap_transform_embedding_stability(iris, iris_subset_model, iris_select
     assert_array_equal(u1_orig, umap.embedding_)
 
 
+@pytest.mark.parametrize("approximate", [False, True])
+@pytest.mark.parametrize("compatibility", [False, True])
+def test_unique_transform_matches_deduplicated_fit(approximate, compatibility):
+    data = np.random.RandomState(42).normal(size=(80, 4)).astype(np.float32)
+    data = np.vstack([data[::-1], data[::3]])
+    reference = np.unique(data, axis=0)
+    options = dict(
+        n_neighbors=5,
+        n_epochs=12,
+        random_state=42,
+        init="random",
+        n_jobs=1,
+        force_approximation_algorithm=approximate,
+        nearest_neighbor_backend="pynndescent",
+        compatibility_layout=compatibility,
+    )
+    model = UMAP(unique=True, **options).fit(data)
+    explicit = UMAP(**options).fit(reference)
+    queries = data[:12] + 0.01
+    np.testing.assert_allclose(model.transform(queries), explicit.transform(queries))
+    model.n_epochs = 0
+    np.testing.assert_array_equal(model.transform(data[:12]), model.embedding_[:12])
+    model.transform_mode = explicit.transform_mode = "graph"
+    np.testing.assert_allclose(
+        model.transform(queries).toarray(), explicit.transform(queries).toarray()
+    )
+
+
+@pytest.mark.parametrize(
+    "sparse, approximate", [(False, False), (False, True), (True, False)]
+)
+def test_unique_update_preserves_vertex_order(sparse, approximate):
+    data = np.random.RandomState(42).normal(size=(80, 4)).astype(np.float32)
+    original = np.vstack([data[::-1], data[::3]])
+    batch = np.vstack([data[:3] + 0.01, data[0], data[0] + 0.01])
+    wrap = csr_matrix if sparse else np.asarray
+    model = UMAP(
+        unique=True,
+        n_neighbors=5,
+        n_epochs=0,
+        random_state=42,
+        n_jobs=1,
+        init="random",
+        force_approximation_algorithm=approximate,
+        nearest_neighbor_backend="pynndescent",
+        compatibility_layout=True,
+    ).fit(wrap(original))
+    initial_order = model._unique_inverse_.copy()
+    model.update(wrap(batch))
+    assert model.graph_.shape == (83, 83)
+    np.testing.assert_array_equal(
+        model._unique_inverse_[: len(original)], initial_order
+    )
+    np.testing.assert_array_equal(model.embedding_[-5], model.embedding_[-1])
+    np.testing.assert_array_equal(model.embedding_[-2], model.embedding_[79])
+    np.testing.assert_allclose(
+        model.transform(wrap(batch)), model.embedding_[-5:], atol=1e-5
+    )
+    before = model.embedding_.copy()
+    model.update(wrap(batch))
+    np.testing.assert_array_equal(model.embedding_[:-5], before)
+    np.testing.assert_array_equal(model.embedding_[-5:], before[-5:])
+    assert model.graph_.shape == (83, 83)
+    assert model._raw_data.shape == (len(original) + 10, 4)
+
+
+@pytest.mark.parametrize("compatibility", [True, False])
+@pytest.mark.parametrize("approximate", [True, False])
+@pytest.mark.parametrize("existing_outlier", [True, False])
+def test_update_masks_only_isolated_points(
+    compatibility, approximate, existing_outlier
+):
+    cluster = (
+        np.random.RandomState(42).normal(scale=0.1, size=(80, 4)).astype(np.float32)
+    )
+    far = cluster[:1] + 100
+    model = UMAP(
+        n_epochs=12,
+        n_neighbors=5,
+        n_jobs=1,
+        random_state=42,
+        init="random",
+        disconnection_distance=1.0,
+        compatibility_layout=compatibility,
+        force_approximation_algorithm=approximate,
+        nearest_neighbor_backend="pynndescent",
+    ).fit(np.vstack((cluster, far)) if existing_outlier else cluster)
+    model.update(cluster[:1] if existing_outlier else far)
+    isolated = disconnected_vertices(model)
+    assert isolated.sum() == 1
+    assert np.isfinite(model.embedding_[~isolated]).all()
+    assert np.isnan(model.embedding_[isolated]).all()
+
+
+@pytest.mark.parametrize("compatibility", [True, False])
+def test_densmap_ignores_isolates_in_density_statistics(compatibility):
+    data = np.random.RandomState(333).normal(scale=0.1, size=(100, 5)).astype(np.float32)
+    data[80] += 100
+    model = UMAP(
+        n_epochs=40,
+        n_neighbors=10,
+        n_jobs=1,
+        random_state=42,
+        init="random",
+        disconnection_distance=1.0,
+        compatibility_layout=compatibility,
+        densmap=True,
+        output_dens=True,
+    ).fit(data[:81])
+    model.update(data[81:])
+    isolated = disconnected_vertices(model)
+    assert isolated.sum() == 1
+    assert np.isnan(model.embedding_[isolated]).all()
+    assert np.isfinite(model.embedding_[~isolated]).all()
+    assert np.isfinite(model.rad_orig_[~isolated]).all()
+
+
+@pytest.mark.parametrize("compatibility", [True, False])
+def test_fully_disconnected_fit_can_reconnect_on_update(compatibility):
+    data = np.arange(10, dtype=np.float32).reshape(-1, 1)
+    model = UMAP(
+        n_neighbors=3,
+        n_epochs=10,
+        random_state=42,
+        n_jobs=1,
+        disconnection_distance=0.5,
+        compatibility_layout=compatibility,
+    ).fit(data)
+    assert np.isnan(model.embedding_).all()
+    model.update(data + 0.1)
+    assert np.isfinite(model.embedding_).all()
+
+
 # -----------
 # UMAP Update
 # -----------
@@ -991,3 +1124,26 @@ def test_float32_input_check_matches_scikit_learn():
         umap_module._check_float32_input(with_inf, "allow-nan")
     # Finite rows whose float32 sum would overflow are still accepted.
     umap_module._check_float32_input(np.full((3, 4), 3e38), True)
+
+
+@pytest.mark.parametrize("compatibility_layout", [True, False])
+def test_transform_ignores_disconnected_training_points(compatibility_layout):
+    # The outlier is disconnected in fit, so its embedding is NaN. A new point
+    # with the outlier among its neighbours should be placed from the others.
+    rng = np.random.default_rng(0)
+    blob = 0.3 * rng.normal(size=(300, 5))
+    outlier = np.array([[5.0, 0.0, 0.0, 0.0, 0.0]])
+    data = np.vstack([blob, outlier]).astype(np.float32)
+    model = UMAP(
+        n_neighbors=10,
+        disconnection_distance=4.0,
+        n_epochs=30,
+        random_state=42,
+        compatibility_layout=compatibility_layout,
+    ).fit(data)
+    assert np.isnan(model.embedding_[-1]).all()
+
+    query = np.array([[3.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    assert np.argmin(np.linalg.norm(data - query, axis=1)) == len(data) - 1
+
+    assert np.isfinite(model.transform(query)).all()

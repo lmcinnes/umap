@@ -371,12 +371,38 @@ def test_umap_bad_hellinger_data(nn_data):
         ("seuclidean", None),
         ("standardised_euclidean", {"sigma": np.ones(4)}),
         ("wminkowski", None),
+        ("weighted_minkowski", None),
+        ("weighted_minkowski", {"w": np.ones(3)}),
     ],
 )
 def test_umap_metric_kwds_bad_shape(nn_data, metric, metric_kwds):
     u = UMAP(metric=metric, metric_kwds=metric_kwds)
     with pytest.raises(ValueError, match="metric_kwds"):
         u.fit(nn_data)
+
+
+@pytest.mark.parametrize(
+    "name, dimensions",
+    [
+        ("spherical_gaussian_energy", 3),
+        ("diagonal_gaussian_energy", 4),
+        ("gaussian_energy", 5),
+    ],
+)
+def test_gaussian_output_dimensions(nn_data, name, dimensions):
+    for size in (dimensions - 1, dimensions + 1):
+        with pytest.raises(ValueError, match=f"n_components={dimensions}"):
+            UMAP(output_metric=name, n_components=size).fit(nn_data)
+    metric = umap_module.dist.named_distances_with_gradients[name]
+    _, gradient = metric(np.ones(dimensions), np.ones(dimensions))
+    assert gradient.shape == (dimensions,)
+
+
+def test_weighted_minkowski_output_and_target_dimensions(nn_data):
+    with pytest.raises(ValueError, match="output_metric_kwds"):
+        UMAP(n_components=3, output_metric="weighted_minkowski").fit(nn_data)
+    with pytest.raises(ValueError, match="target_metric_kwds"):
+        UMAP(target_metric="weighted_minkowski").fit(nn_data[:40], nn_data[:40, :3])
 
 
 def test_umap_output_metric_kwds_bad_shape(nn_data):

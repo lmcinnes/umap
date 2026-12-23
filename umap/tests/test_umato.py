@@ -25,6 +25,25 @@ def test_default_n_hubs(n_samples, expected):
     assert umato.default_n_hubs(n_samples) == expected
 
 
+@pytest.mark.parametrize("bad_id", [-2, 4, 0.5])
+def test_hub_helpers_reject_invalid_neighbors(bad_id):
+    indices = np.array([[0, 1], [1, bad_id], [2, -1], [3, 2]])
+    with pytest.raises(ValueError, match="knn_indices"):
+        umato.select_hubs(indices, 2)
+    with pytest.raises(ValueError, match="knn_indices"):
+        umato.expand_hubs(indices, [0])
+    with pytest.raises(ValueError, match="knn_indices"):
+        umato.place_outliers(
+            np.zeros((4, 2)), np.zeros(4), indices, np.random.RandomState(1)
+        )
+
+
+@pytest.mark.parametrize("hubs", [[-1], [3], [1.5], [[0]]])
+def test_expand_hubs_rejects_invalid_hubs(hubs):
+    with pytest.raises(ValueError, match="hubs"):
+        umato.expand_hubs(np.array([[0, 1], [1, -1], [2, 1]]), hubs)
+
+
 def test_select_hubs_partitions_every_point(blobs):
     X, _ = blobs
     knn = _knn(X)
