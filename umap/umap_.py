@@ -5668,7 +5668,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     else self.n_epochs
                 )
                 embedding, aux_data = self._fit_embed_data(
-                    fit_data, 0 if epochs is None else epochs, init, random_state
+                    fit_data, epochs, init, random_state
                 )
                 embedding[np.asarray(self.graph_.sum(axis=1)).ravel() == 0] = np.nan
                 if self.n_epochs_list is not None:

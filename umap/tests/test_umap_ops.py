@@ -805,6 +805,21 @@ def test_umap_update_new_points_without_original_neighbors(iris):
     assert np.all(np.isfinite(model.embedding_))
 
 
+@pytest.mark.parametrize("compatibility_layout", [True, False])
+def test_umap_update_uses_default_epochs(iris, compatibility_layout):
+    # n_epochs=None means 500 epochs for a small dataset, in update() as in fit()
+    embeddings = []
+    for n_epochs in (None, 500):
+        model = UMAP(
+            n_epochs=n_epochs,
+            random_state=42,
+            compatibility_layout=compatibility_layout,
+        ).fit(iris.data[:100])
+        model.update(iris.data[100:])
+        embeddings.append(model.embedding_)
+    np.testing.assert_allclose(embeddings[0], embeddings[1])
+
+
 @pytest.mark.parametrize("force_approximation_algorithm", [False, True])
 def test_umap_update_densmap(iris, force_approximation_algorithm):
     # update() must recompute the graph distances used by densMAP and
