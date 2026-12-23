@@ -587,6 +587,20 @@ def haversine_grad(x, y):
 
 
 @numba.njit()
+def haversine_latitude_grad(x, y):
+    # haversine_grad measures the first coordinate from a pole, as used for
+    # spherical embeddings. Shift it for data given as (latitude, longitude).
+    shift = np.array([np.pi / 2, 0.0])
+    return haversine_grad(x - shift, y - shift)
+
+
+@numba.njit()
+def haversine_colatitude(x, y):
+    # The distance used by haversine_grad, for spherical embeddings
+    return haversine_grad(x, y)[0]
+
+
+@numba.njit()
 def yule(x, y):
     num_true_true = 0.0
     num_true_false = 0.0

@@ -6,6 +6,9 @@ Some notes on new features in various releases
 Changes since 0.6.0
 -------------------
 
+* ``inverse_transform`` handles latitudes correctly for ``metric="haversine"``
+  and ``output_metric="haversine"``. Points near the equator could be mapped
+  far away from the data.
 * With ``compatibility_layout=False``, UMAP tunes the optional RINND graph
   build for dense Euclidean and cosine data and uses RINND for supported
   sparse inputs when available. See :doc:`performance` for details.

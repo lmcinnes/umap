@@ -3,6 +3,7 @@ import pytest
 from sklearn.datasets import load_digits, make_blobs
 
 from umap import UMAP
+from umap.distances import haversine, haversine_latitude_grad
 
 
 @pytest.fixture(scope="module")
@@ -90,3 +91,41 @@ def test_inverse_transform_skips_disconnected_vertices():
     assert np.isfinite(result).all()
     # The points come from the blob, not from the disconnected outlier
     assert np.abs(result).max() < 2.0
+
+
+def test_inverse_transform_haversine_input():
+    # The gradient took the latitudes for angles from a pole, so points near
+    # the equator were moved far away from the data.
+    rng = np.random.default_rng(42)
+    data = rng.uniform(-0.4, 0.4, size=(300, 2)).astype(np.float32)
+    model = UMAP(metric="haversine", random_state=42, transform_seed=42).fit(data)
+
+    result = model.inverse_transform(model.embedding_[:50])
+
+    errors = [haversine(x, y) for x, y in zip(result, data[:50])]
+    assert np.median(errors) < 0.1
+
+
+def test_inverse_transform_haversine_output():
+    # The neighbors in the embedding were ranked and weighted with a distance
+    # for latitudes, while the embedding has angles from a pole.
+    data, _ = make_blobs(n_samples=300, n_features=6, centers=6, random_state=0)
+    model = UMAP(output_metric="haversine", random_state=0, transform_seed=42)
+    model.fit(data)
+
+    result = model.inverse_transform(model.embedding_[:100])
+
+    errors = np.linalg.norm(result - data[:100], axis=1)
+    spread = np.linalg.norm(data - data.mean(axis=0), axis=1).mean()
+    assert np.mean(errors) < 0.55 * spread
+
+
+def test_haversine_latitude_grad():
+    x, y = np.array([0.3, -0.8]), np.array([-0.2, 0.5])
+    distance, grad = haversine_latitude_grad(x, y)
+    numeric_grad = [
+        (haversine(x + step, y) - haversine(x - step, y)) / 2e-6
+        for step in 1e-6 * np.eye(2)
+    ]
+    np.testing.assert_allclose(distance, haversine(x, y))
+    np.testing.assert_allclose(grad, numeric_grad, atol=1e-5)

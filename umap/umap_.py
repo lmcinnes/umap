@@ -3674,9 +3674,13 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             else:
                 self._input_distance_func = dist.named_distances[self.metric]
             try:
-                self._inverse_distance_func = dist.named_distances_with_gradients[
-                    self.metric
-                ]
+                if self.metric == "haversine":
+                    # the input data has latitudes, not angles from a pole
+                    self._inverse_distance_func = dist.haversine_latitude_grad
+                else:
+                    self._inverse_distance_func = dist.named_distances_with_gradients[
+                        self.metric
+                    ]
             except KeyError:
                 warn(
                     "gradient function is not yet implemented for {} distance metric; "
@@ -5475,6 +5479,9 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 return _out_m(x, y, *kwds)[0]
 
             dist_only_func = _output_dist_only
+        elif self.output_metric == "haversine":
+            # the embedding has angles from a pole, not latitudes
+            dist_only_func = dist.haversine_colatitude
         elif self.output_metric in dist.named_distances.keys():
             dist_only_func = dist.named_distances[self.output_metric]
         else:
