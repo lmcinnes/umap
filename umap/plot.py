@@ -1286,7 +1286,7 @@ def diagnostic(
         else:
             diagnostic_data = {}
             for plt_type in _diagnostic_types:
-                _, sub_diagnostic = diagnostic(
+                sub_diagnostic = diagnostic(
                     umap_object,
                     diagnostic_type=plt_type,
                     point_size=point_size / 4.0,

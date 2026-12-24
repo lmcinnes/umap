@@ -51,6 +51,21 @@ def test_plot_runs_at_all(mapper, iris, iris_selection):
 
 
 @plot_only
+def test_diagnostic_all_without_plotting(mapper, iris):
+    from umap import plot as umap_plot
+
+    diagnostics = umap_plot.diagnostic(
+        mapper, diagnostic_type="all", return_diagnostics=True, plot_result=False
+    )
+
+    assert set(diagnostics) == set(umap_plot._diagnostic_types)
+    for values in diagnostics.values():
+        assert values.shape[0] == iris.data.shape[0]
+
+    assert umap_plot.diagnostic(mapper, "all", plot_result=False) is None
+
+
+@plot_only
 @pytest.mark.parametrize("interactive_text_search", [False, True])
 def test_show_interactive_plot(mapper, iris, monkeypatch, interactive_text_search):
     from umap import plot as umap_plot
