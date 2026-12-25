@@ -6,6 +6,11 @@ Some notes on new features in various releases
 Changes since 0.6.0
 -------------------
 
+* ``AlignedUMAP`` now aligns each dataset with the datasets after it over the
+  whole ``alignment_window_size``. Previously the dataset ``window_size`` steps
+  ahead and the last dataset were ignored in the forward direction, so with two
+  datasets the first was never pulled towards the second. This affects only
+  ``compatibility_layout=False``.
 * With ``compatibility_layout=False``, UMAP tunes the optional RINND graph
   build for dense Euclidean and cosine data and uses RINND for supported
   sparse inputs when available. See :doc:`performance` for details.

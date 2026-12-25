@@ -95,7 +95,7 @@ def expand_relations(relation_dicts, window_size=3):
     for i in range(result.shape[0]):
         for j in range(window_size):
             result_index = (window_size) + (j + 1)
-            if i + j + 1 >= len(relation_dicts):
+            if i + j + 1 > len(relation_dicts):
                 result[i, result_index] = np.full(max_n_samples, -1, dtype=np.int32)
             else:
                 mapping = np.arange(max_n_samples, dtype=np.int32)
@@ -114,6 +114,20 @@ def expand_relations(relation_dicts, window_size=3):
                 result[i, result_index] = mapping
 
     return result
+
+
+def drop_legacy_relations(relations):
+    """Remove the forward relations that umap-learn 0.5.x did not use.
+
+    It ignored relations to the last dataset, and relations to the dataset
+    ``window_size`` steps ahead. Seeded ``compatibility_layout=True`` fits have
+    to keep doing so. The array is modified in place.
+    """
+    n_models = relations.shape[0]
+    window_size = (relations.shape[1] - 1) // 2
+    relations[:, 2 * window_size] = -1
+    for offset in range(1, min(window_size, n_models)):
+        relations[n_models - 1 - offset, window_size + offset] = -1
 
 
 @numba.njit()
@@ -524,6 +538,8 @@ target_weight, transform_seed, force_approximation_algorithm, verbose, unique:
 
         window_size = fit_params.get("window_size", self.alignment_window_size)
         relations = expand_relations(self.dict_relations_, window_size)
+        if self._compatibility_layout:
+            drop_legacy_relations(relations)
 
         indptr_list = numba.typed.List.empty_list(numba.types.int32[::1])
         indices_list = numba.typed.List.empty_list(numba.types.int32[::1])
