@@ -189,7 +189,7 @@ _EXPAND_RELATIONS_WS3 = np.array(
             [-1, -1, -1, -1],
             [1, 2, 0, 3],
             [-1, 1, 0, 2],
-            [-1, -1, -1, -1],
+            [-1, 0, -1, 3],
         ],
         [
             [-1, -1, -1, -1],
@@ -197,7 +197,7 @@ _EXPAND_RELATIONS_WS3 = np.array(
             [2, 0, 1, 3],
             [-1, -1, -1, -1],
             [0, -1, 1, 2],
-            [-1, -1, -1, -1],
+            [-1, -1, 0, 3],
             [-1, -1, -1, -1],
         ],
         [
@@ -205,7 +205,7 @@ _EXPAND_RELATIONS_WS3 = np.array(
             [2, 1, 3, -1],
             [0, 2, 3, -1],
             [-1, -1, -1, -1],
-            [-1, -1, -1, -1],
+            [-1, 0, 3, -1],
             [-1, -1, -1, -1],
             [-1, -1, -1, -1],
         ],
@@ -231,12 +231,42 @@ def test_expand_relations_golden_ws3():
 
 @pytest.mark.parametrize(
     "window_size,shape,total",
-    [(1, (4, 3, 4), -9), (2, (4, 5, 4), -19), (3, (4, 7, 4), -45)],
+    [(1, (4, 3, 4), -4), (2, (4, 5, 4), -9), (3, (4, 7, 4), -30)],
 )
 def test_expand_relations_shape_and_sum(window_size, shape, total):
     result = expand_relations(_EXPAND_RELATIONS_INPUT, window_size=window_size)
     assert result.shape == shape
     assert int(result.sum()) == total
+
+
+@pytest.mark.parametrize(
+    "n_slices,window_size",
+    [(2, 3), (3, 1)],
+)
+@pytest.mark.parametrize("compatibility_layout", [True, False])
+def test_alignment_looks_forward(
+    aligned_iris,
+    aligned_iris_relations,
+    n_slices,
+    window_size,
+    compatibility_layout,
+):
+    data, _ = aligned_iris
+    free, aligned = [
+        AlignedUMAP(
+            n_epochs=20,
+            random_state=42,
+            alignment_window_size=window_size,
+            alignment_regularisation=regularisation,
+            compatibility_layout=compatibility_layout,
+        )
+        .fit(data[:n_slices], relations=aligned_iris_relations[: n_slices - 1])
+        .embeddings_
+        for regularisation in (0.0, 0.1)
+    ]
+    moved = [not np.array_equal(a, b) for a, b in zip(free, aligned)]
+    # umap-learn 0.5.x never pulled the first slice in these cases
+    assert moved == [not compatibility_layout] + [True] * (n_slices - 1)
 
 
 @pytest.mark.parametrize("compatibility_layout", [True, False])

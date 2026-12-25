@@ -5442,7 +5442,7 @@ def _optimize_layout_aligned_euclidean_single_epoch(
                 for d in range(dim):
                     grad_d = clip(grad_coeff * (current[d] - other[d]))
 
-                    for offset in range(-window_size, window_size):
+                    for offset in range(-window_size, window_size + 1):
                         neighbor_m = m + offset
                         if n_embeddings > neighbor_m >= 0 != offset:
                             identified_index = relations[m, offset + window_size, j]
@@ -5462,7 +5462,7 @@ def _optimize_layout_aligned_euclidean_single_epoch(
                     if move_other:
                         other_grad_d = clip(grad_coeff * (other[d] - current[d]))
 
-                        for offset in range(-window_size, window_size):
+                        for offset in range(-window_size, window_size + 1):
                             neighbor_m = m + offset
                             if n_embeddings > neighbor_m >= 0 != offset:
                                 identified_index = relations[m, offset + window_size, k]
@@ -5515,7 +5515,7 @@ def _optimize_layout_aligned_euclidean_single_epoch(
                         else:
                             grad_d = 0.0
 
-                        for offset in range(-window_size, window_size):
+                        for offset in range(-window_size, window_size + 1):
                             neighbor_m = m + offset
                             if n_embeddings > neighbor_m >= 0 != offset:
                                 identified_index = relations[m, offset + window_size, j]
