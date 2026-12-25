@@ -6,6 +6,8 @@ Some notes on new features in various releases
 Changes since 0.6.0
 -------------------
 
+* ``AlignedUMAP.update`` no longer fills the new embedding with NaN when a
+  related point was disconnected in an earlier dataset.
 * With ``compatibility_layout=False``, UMAP tunes the optional RINND graph
   build for dense Euclidean and cosine data and uses RINND for supported
   sparse inputs when available. See :doc:`performance` for details.

@@ -280,6 +280,25 @@ def init_from_existing(previous_embedding, graph, relations):
     )
 
 
+def drop_relations_to_nan(relations, embeddings):
+    """Return a copy of relations without links to rows that are NaN in embeddings.
+
+    Vertices that were disconnected in an earlier fit have no position, so
+    aligning to them would turn the related points into NaN as well.
+    """
+    result = relations.copy()
+    window_size = (relations.shape[1] - 1) // 2
+    is_nan = [np.isnan(embedding).any(axis=1) for embedding in embeddings]
+    for m in range(relations.shape[0]):
+        for i in range(relations.shape[1]):
+            neighbor_m = m + i - window_size
+            if 0 <= neighbor_m < len(embeddings) and is_nan[neighbor_m].any():
+                related = np.where(relations[m, i] >= 0)[0]
+                missing = is_nan[neighbor_m][relations[m, i, related]]
+                result[m, i, related[missing]] = -1
+    return result
+
+
 class AlignedUMAP(BaseEstimator):
     """Jointly embed a sequence of related datasets with aligned UMAP layouts.
 
@@ -714,14 +733,22 @@ target_weight, transform_seed, force_approximation_algorithm, verbose, unique:
             new_relations,
         )
 
-        # TODO: We can likely make this more efficient and not recompute each time
-        inv_dict_relations = invert_dict(new_dict_relations)
+        # TODO: We can likely make this more efficient and not recompute each time.
+        # Points that were disconnected in the previous slice have no position to
+        # start from, so treat them as unrelated
+        previous_is_nan = np.isnan(self.embeddings_[-1]).any(axis=1)
+        inv_dict_relations = {
+            new: old
+            for new, old in invert_dict(new_dict_relations).items()
+            if not previous_is_nan[old]
+        }
 
         new_embedding = init_from_existing(
             self.embeddings_[-1], new_mapper.graph_, inv_dict_relations
         )
 
         self.embeddings_.append(new_embedding)
+        new_relations = drop_relations_to_nan(new_relations, self.embeddings_)
 
         rng_state_transform = np.random.RandomState(self.transform_seed)
         seed_triplet = rng_state_transform.randint(INT32_MIN, INT32_MAX, 3).astype(
@@ -739,3 +766,6 @@ target_weight, transform_seed, force_approximation_algorithm, verbose, unique:
             seed_triplet,
             lambda_=self.alignment_regularisation,
         )
+
+        disconnected_vertices = np.array(new_mapper.graph_.sum(axis=1)).flatten() == 0
+        self.embeddings_[-1][disconnected_vertices] = np.full(self.n_components, np.nan)
