@@ -204,19 +204,19 @@ It can sometimes be useful to train the embedder until some plateau in training 
     embedder = ParametricUMAP(
         verbose=True,
         keras_fit_kwargs = keras_fit_kwargs,
-        n_training_epochs=20
     )
+    embedder.n_training_epochs = 20
 
 
-We also passed in :python:`n_training_epochs = 20`, allowing early stopping to end training before 20 epochs are reached. 
+We also set :python:`n_training_epochs = 20`, allowing early stopping to end training before 20 epochs are reached. Early stopping and its :python:`patience` count Keras epochs, of which there are :python:`n_training_epochs * loss_report_frequency` (200 here). 
 
 
 Additional important parameters
 -------------------------------
 
 * **batch_size:** ParametricUMAP in trained over batches of edges randomly sampled from the UMAP graph, and then trained via gradient descent.  ParametricUMAP defaults to a batch size of 1000 edges, but can be adjusted to a value that fits better on your GPU or CPU.
-* **loss_report_frequency:** If set to 1, an epoch in the Keras embedding refers to a single iteration over the graph computed in UMAP. Setting :python:`loss_report_frequency` to 10, would split up that epoch into 10 separate epochs, for more frequent reporting. 
-* **n_training_epochs:** The number of epochs over the UMAP graph to train for (irrespective of :python:`loss_report_frequency`). Training the network for multiple epochs will result in better embeddings, but take longer. This parameter is different than :python:`n_epochs` in the base UMAP class, which corresponds to the maximum number of times an edge is trained in a single ParametricUMAP epoch.
+* **loss_report_frequency:** Each epoch over the UMAP graph is split into this many Keras epochs, for more frequent loss reporting. The default is 10, so Keras shows 10 epochs for one training epoch, each covering a tenth of the edges. Set it to 1 to make a Keras epoch one pass over the graph. It is not a constructor argument; set it on the object before calling :python:`fit`.
+* **n_training_epochs:** The number of epochs over the UMAP graph to train for (irrespective of :python:`loss_report_frequency`), by default 1. It is not a constructor argument; set it on the object before calling :python:`fit`. Training the network for multiple epochs will result in better embeddings, but take longer. This parameter is different than :python:`n_epochs` in the base UMAP class, which corresponds to the maximum number of times an edge is trained in a single ParametricUMAP epoch.
 * **optimizer:** The optimizer used to train the neural network. by default Adam (:python:`tf.keras.optimizers.Adam(1e-3)`) is used. You might be able to speed up or improve training by using a different optimizer.
 * **parametric_embedding:** If set to false, a non-parametric embedding is learned, using the same code as the parametric embedding, which can serve as a direct comparison between parametric and non-parametric embedding using the same optimizer. The parametric embeddings are performed over the entire dataset simultaneously. 
 * **global_correlation_loss_weight:** Whether to additionally train on correlation of global pairwise relationships (multidimensional scaling)
