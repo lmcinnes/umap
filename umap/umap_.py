@@ -4,6 +4,7 @@
 from __future__ import print_function
 
 from concurrent.futures import ThreadPoolExecutor
+import functools
 import hashlib
 import inspect
 import locale
@@ -169,7 +170,9 @@ RINND_SPARSE_METRICS = RINND_METRICS.intersection(pynn_sparse_named_distances) -
 }
 RINND_PROGRESSIVE_METRICS = frozenset(("euclidean", "l2", "sqeuclidean", "cosine"))
 
-_INPUT_HASH_ALGORITHM = "blake2b-tree-v1"
+_INPUT_HASH_ALGORITHM = "sha256-tree-v1"
+# Only used to check inputs against models saved by umap 0.6.
+_BLAKE2B_HASH_ALGORITHM = "blake2b-tree-v1"
 _INPUT_HASH_CHUNK_SIZE = 16 * 1024 * 1024
 
 DISCONNECTION_DISTANCES = {
@@ -220,11 +223,20 @@ def _check_metric_kwds_shape(metric, metric_kwds, n_features, kwds_name):
         raise ValueError(message)
 
 
-def _input_hash_chunk(chunk):
-    return hashlib.blake2b(chunk, digest_size=32, person=b"umap-chunk-v1").digest()
+def _new_input_hasher(algorithm, tag):
+    # SHA-256 is available on FIPS-mode systems, BLAKE2 and MD5 are not.
+    if algorithm == _BLAKE2B_HASH_ALGORITHM:
+        return hashlib.blake2b(digest_size=32, person=tag)
+    return hashlib.sha256(tag)
 
 
-def _update_input_hash(hasher, tag, array, n_jobs, chunk_size):
+def _input_hash_chunk(chunk, algorithm):
+    hasher = _new_input_hasher(algorithm, b"umap-chunk-v1")
+    hasher.update(chunk)
+    return hasher.digest()
+
+
+def _update_input_hash(hasher, tag, array, n_jobs, chunk_size, algorithm):
     array = np.asarray(array)
     if not array.flags.c_contiguous:
         raise ValueError("Input hash arrays must be C-contiguous")
@@ -249,30 +261,35 @@ def _update_input_hash(hasher, tag, array, n_jobs, chunk_size):
         byte_view[start : min(start + chunk_size, byte_view.nbytes)]
         for start in chunk_starts
     )
+    hash_chunk = functools.partial(_input_hash_chunk, algorithm=algorithm)
     if n_jobs == 1:
-        digests = map(_input_hash_chunk, chunks)
+        digests = map(hash_chunk, chunks)
         for digest in digests:
             hasher.update(digest)
     else:
         with ThreadPoolExecutor(max_workers=n_jobs) as executor:
-            for digest in executor.map(_input_hash_chunk, chunks):
+            for digest in executor.map(hash_chunk, chunks):
                 hasher.update(digest)
 
 
-def _input_data_hash(data, n_jobs=-1, chunk_size=_INPUT_HASH_CHUNK_SIZE):
+def _input_data_hash(
+    data, n_jobs=-1, chunk_size=_INPUT_HASH_CHUNK_SIZE, algorithm=_INPUT_HASH_ALGORITHM
+):
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
 
     n_jobs = joblib.effective_n_jobs(n_jobs)
-    hasher = hashlib.blake2b(digest_size=32, person=b"umap-input-v1")
+    hasher = _new_input_hasher(algorithm, b"umap-input-v1")
     if scipy.sparse.isspmatrix_csr(data):
         hasher.update(b"csr")
         hasher.update(struct.pack("<QQ", *data.shape))
-        _update_input_hash(hasher, "data", data.data, n_jobs, chunk_size)
-        _update_input_hash(hasher, "indices", data.indices, n_jobs, chunk_size)
-        _update_input_hash(hasher, "indptr", data.indptr, n_jobs, chunk_size)
+        _update_input_hash(hasher, "data", data.data, n_jobs, chunk_size, algorithm)
+        _update_input_hash(
+            hasher, "indices", data.indices, n_jobs, chunk_size, algorithm
+        )
+        _update_input_hash(hasher, "indptr", data.indptr, n_jobs, chunk_size, algorithm)
     else:
-        _update_input_hash(hasher, "dense", data, n_jobs, chunk_size)
+        _update_input_hash(hasher, "dense", data, n_jobs, chunk_size, algorithm)
     return hasher.hexdigest()
 
 
@@ -5001,10 +5018,11 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     f"data with {self._raw_data.shape[1]} features."
                 )
                 
-        if getattr(self, "_input_hash_algorithm", None) == _INPUT_HASH_ALGORITHM:
-            x_hash = _input_data_hash(X, self.n_jobs)
-        else:
+        algorithm = getattr(self, "_input_hash_algorithm", None)
+        if algorithm is None:
             x_hash = joblib.hash(X)
+        else:
+            x_hash = _input_data_hash(X, self.n_jobs, algorithm=algorithm)
             
         if x_hash == self._input_hash:
             if self.transform_mode == "embedding":

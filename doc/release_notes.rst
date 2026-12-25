@@ -6,6 +6,9 @@ Some notes on new features in various releases
 Changes since 0.6.0
 -------------------
 
+* ``fit`` works on FIPS-mode systems: the hash that ``transform`` uses to
+  recognise the training data is now SHA-256 instead of BLAKE2b. Models saved
+  with earlier versions still work.
 * With ``compatibility_layout=False``, UMAP tunes the optional RINND graph
   build for dense Euclidean and cosine data and uses RINND for supported
   sparse inputs when available. See :doc:`performance` for details.

@@ -215,6 +215,32 @@ def test_transform_supports_legacy_joblib_input_hash():
     assert model.transform(model._raw_data.copy()) is model.embedding_
 
 
+def _fips_unavailable(*args, **kwargs):
+    raise ValueError("unsupported hash type (in FIPS mode)")
+
+
+def test_fit_transform_without_non_fips_hashes(monkeypatch):
+    # RHEL in FIPS mode provides neither BLAKE2 nor MD5.
+    monkeypatch.setattr(umap_module.hashlib, "blake2b", _fips_unavailable)
+    monkeypatch.setattr(umap_module.hashlib, "md5", _fips_unavailable)
+    data, _ = make_blobs(n_samples=40, n_features=4, centers=3, random_state=42)
+    data = data.astype(np.float32)
+    model = UMAP(n_neighbors=5, n_epochs=5, random_state=42).fit(data)
+
+    assert model.transform(data.copy()) is model.embedding_
+
+
+def test_transform_supports_blake2b_input_hash():
+    data, _ = make_blobs(n_samples=40, n_features=4, centers=3, random_state=42)
+    model = UMAP(n_neighbors=5, n_epochs=5, random_state=42).fit(data)
+    model._input_hash_algorithm = "blake2b-tree-v1"
+    model._input_hash = umap_module._input_data_hash(
+        model._raw_data, algorithm="blake2b-tree-v1"
+    )
+
+    assert model.transform(model._raw_data.copy()) is model.embedding_
+
+
 # Transform isn't stable under batching; hard to opt out of this.
 # @SkipTest
 # def test_scikit_learn_compatibility():
