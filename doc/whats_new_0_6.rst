@@ -224,7 +224,7 @@ Other changes and bug fixes
 * Reproducible *and* parallel results also apply to ``transform`` and to
   DensMAP, which can now be combined with the Adam or momentum optimizers.
 * Optional RINND nearest-neighbour backend
-  (``pip install umap-learn[rinnd]``, ``nearest_neighbor_backend``).
+  (``pip install "umap-learn[rinnd]"``, ``nearest_neighbor_backend``).
 * New initialization scaling controls: ``init_rescale`` and ``init_scale_factor``.
 * ``inverse_transform``: vectorized Delaunay adjacency (~2700x faster, 50%
   less RAM), dimension validation, and a warning plus nearest-point
