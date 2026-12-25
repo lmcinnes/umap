@@ -194,6 +194,23 @@ def get_nth_item_or_val(iterable_or_val, n):
         raise ValueError("Unrecognized parameter type")
 
 
+def layout_curve_params(mappers):
+    """Per-model ``a`` and ``b`` for the joint layout, as fitted by each mapper."""
+    params = []
+    for mapper in mappers:
+        if (mapper.a is None or mapper.b is None) and (
+            mapper.min_dist == 0.1 and mapper.spread == 1.0
+        ):
+            # The values the aligned layout has always used for the default
+            # curve. The fitted ones differ by about 1e-10, which is enough to
+            # change seeded results.
+            params.append((1.576943460405378, 0.8950608781227859))
+        else:
+            params.append((mapper._a, mapper._b))
+    a, b = np.array(params).T
+    return a, b
+
+
 PARAM_NAMES = (
     "n_neighbors",
     "n_components",
@@ -587,6 +604,7 @@ target_weight, transform_seed, force_approximation_algorithm, verbose, unique:
         seed_triplet = rng_state_transform.randint(INT32_MIN, INT32_MAX, 3).astype(
             np.int64
         )
+        a, b = layout_curve_params(self.mappers_)
         self.embeddings_ = optimize_layout_aligned_euclidean(
             embeddings,
             embeddings,
@@ -597,6 +615,8 @@ target_weight, transform_seed, force_approximation_algorithm, verbose, unique:
             regularisation_weights,
             relations,
             seed_triplet,
+            a=a,
+            b=b,
             lambda_=self.alignment_regularisation,
             move_other=True,
         )
@@ -727,6 +747,7 @@ target_weight, transform_seed, force_approximation_algorithm, verbose, unique:
         seed_triplet = rng_state_transform.randint(INT32_MIN, INT32_MAX, 3).astype(
             np.int64
         )
+        a, b = layout_curve_params(self.mappers_)
         self.embeddings_ = optimize_layout_aligned_euclidean(
             self.embeddings_,
             self.embeddings_,
@@ -737,5 +758,7 @@ target_weight, transform_seed, force_approximation_algorithm, verbose, unique:
             new_regularisation_weights,
             new_relations,
             seed_triplet,
+            a=a,
+            b=b,
             lambda_=self.alignment_regularisation,
         )
