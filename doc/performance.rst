@@ -20,7 +20,7 @@ is often considerably faster:
 
 .. code:: bash
 
-    pip install umap-learn[rinnd]
+    pip install "umap-learn[rinnd]"
 
 The backend is selected with ``nearest_neighbor_backend``:
 

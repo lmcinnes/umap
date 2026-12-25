@@ -143,7 +143,7 @@ If you wish to use the plotting functionality you can use
 
 .. code:: bash
 
-    pip install umap-learn[plot]
+    pip install "umap-learn[plot]"
 
 to install all the plotting dependencies.
 
@@ -153,7 +153,7 @@ installed either using the instructions at https://www.tensorflow.org/install
 
 .. code:: bash
 
-    pip install umap-learn[parametric_umap]
+    pip install "umap-learn[parametric_umap]"
 
 for a CPU-only version of Tensorflow.
 
@@ -162,14 +162,14 @@ provide additional CPU optimizations:
 
 .. code:: bash
 
-    pip install umap-learn[tbb]
+    pip install "umap-learn[tbb]"
 
 The optional RINND backend can accelerate nearest-neighbor graph
 construction for dense data. Recent builds also support SciPy sparse matrices.
 
 .. code:: bash
 
-    pip install umap-learn[rinnd]
+    pip install "umap-learn[rinnd]"
 
 With ``compatibility_layout=False`` (the new 0.6 pipeline), UMAP uses RINND
 automatically for datasets of 4,096 or more samples when it is installed and

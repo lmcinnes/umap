@@ -126,7 +126,7 @@ The new pipeline (``compatibility_layout=False``)
 * Faster nearest-neighbor descent settings and a parallel sparse kernel for
   the fuzzy union/intersection.
 * Optional `RINND <https://pypi.org/project/rinnd/>`_ backend for building the
-  nearest-neighbor graph (``pip install umap-learn[rinnd]``), selected with
+  nearest-neighbor graph (``pip install "umap-learn[rinnd]"``), selected with
   ``nearest_neighbor_backend`` (``"auto"``, ``"rinnd"`` or
   ``"pynndescent"``). See :doc:`performance` for the requirements.
 * A new tutorial, :doc:`large_datasets`, walks through these choices on
