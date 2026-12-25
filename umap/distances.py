@@ -1057,30 +1057,30 @@ def gaussian_energy_grad(x, y):  # pragma: no cover
     mu_1 = x[0] - y[0]
     mu_2 = x[1] - y[1]
 
-    # Ensure width are positive
-    x[2] = np.abs(x[2])
-    y[2] = np.abs(y[2])
-
-    # Ensure heights are positive
-    x[3] = np.abs(x[3])
-    y[3] = np.abs(y[3])
+    # Ensure widths and heights are positive without mutating inputs
+    sign_w = np.sign(x[2])
+    sign_h = np.sign(x[3])
+    wx = np.abs(x[2])
+    wy = np.abs(y[2])
+    hx = np.abs(x[3])
+    hy = np.abs(y[3])
 
     # Ensure angle is in range -pi,pi
     # d(arcsin(sin(t)))/dt = sign(cos(t)); the raw-angle sign is needed so the
     # gradient w.r.t. the pre-wrap angle stays correct outside [-pi/2, pi/2].
     angle_sign = np.sign(np.cos(x[4]))
-    x[4] = np.arcsin(np.sin(x[4]))
-    y[4] = np.arcsin(np.sin(y[4]))
+    tx = np.arcsin(np.sin(x[4]))
+    ty = np.arcsin(np.sin(y[4]))
 
     # Covariance entries for y
-    a = y[2] * np.cos(y[4]) ** 2 + y[3] * np.sin(y[4]) ** 2
-    b = (y[2] - y[3]) * np.sin(y[4]) * np.cos(y[4])
-    c = y[3] * np.cos(y[4]) ** 2 + y[2] * np.sin(y[4]) ** 2
+    a = wy * np.cos(ty) ** 2 + hy * np.sin(ty) ** 2
+    b = (wy - hy) * np.sin(ty) * np.cos(ty)
+    c = hy * np.cos(ty) ** 2 + wy * np.sin(ty) ** 2
 
     # Sum of covariance matrices
-    sigma_11 = x[2] * np.cos(x[4]) ** 2 + x[3] * np.sin(x[4]) ** 2 + a
-    sigma_12 = (x[2] - x[3]) * np.sin(x[4]) * np.cos(x[4]) + b
-    sigma_22 = x[2] * np.sin(x[4]) ** 2 + x[3] * np.cos(x[4]) ** 2 + c
+    sigma_11 = wx * np.cos(tx) ** 2 + hx * np.sin(tx) ** 2 + a
+    sigma_12 = (wx - hx) * np.sin(tx) * np.cos(tx) + b
+    sigma_22 = wx * np.sin(tx) ** 2 + hx * np.cos(tx) ** 2 + c
 
     # Determinant of the sum of covariances
     det_sigma = np.abs(sigma_11 * sigma_22 - sigma_12**2)
@@ -1100,44 +1100,46 @@ def gaussian_energy_grad(x, y):  # pragma: no cover
     grad[0] = (2 * sigma_22 * mu_1 - 2 * sigma_12 * mu_2) / det_sigma
     grad[1] = (2 * sigma_11 * mu_2 - 2 * sigma_12 * mu_1) / det_sigma
 
-    grad[2] = mu_2 * (mu_2 * np.cos(x[4]) ** 2 - mu_1 * np.cos(x[4]) * np.sin(x[4]))
-    grad[2] += mu_1 * (mu_1 * np.sin(x[4]) ** 2 - mu_2 * np.cos(x[4]) * np.sin(x[4]))
+    grad[2] = mu_2 * (mu_2 * np.cos(tx) ** 2 - mu_1 * np.cos(tx) * np.sin(tx))
+    grad[2] += mu_1 * (mu_1 * np.sin(tx) ** 2 - mu_2 * np.cos(tx) * np.sin(tx))
     grad[2] *= det_sigma
-    grad[2] -= x_inv_sigma_y_numerator * np.cos(x[4]) ** 2 * sigma_22
-    grad[2] -= x_inv_sigma_y_numerator * np.sin(x[4]) ** 2 * sigma_11
-    grad[2] += x_inv_sigma_y_numerator * 2 * sigma_12 * np.sin(x[4]) * np.cos(x[4])
+    grad[2] -= x_inv_sigma_y_numerator * np.cos(tx) ** 2 * sigma_22
+    grad[2] -= x_inv_sigma_y_numerator * np.sin(tx) ** 2 * sigma_11
+    grad[2] += x_inv_sigma_y_numerator * 2 * sigma_12 * np.sin(tx) * np.cos(tx)
     grad[2] /= det_sigma**2 + 1e-8
     grad[2] += (
-        np.cos(x[4]) ** 2 * sigma_22
-        + np.sin(x[4]) ** 2 * sigma_11
-        - 2 * sigma_12 * np.sin(x[4]) * np.cos(x[4])
+        np.cos(tx) ** 2 * sigma_22
+        + np.sin(tx) ** 2 * sigma_11
+        - 2 * sigma_12 * np.sin(tx) * np.cos(tx)
     ) / det_sigma
+    grad[2] *= sign_w
 
-    grad[3] = mu_1 * (mu_1 * np.cos(x[4]) ** 2 + mu_2 * np.cos(x[4]) * np.sin(x[4]))
-    grad[3] += mu_2 * (mu_2 * np.sin(x[4]) ** 2 + mu_1 * np.cos(x[4]) * np.sin(x[4]))
+    grad[3] = mu_1 * (mu_1 * np.cos(tx) ** 2 + mu_2 * np.cos(tx) * np.sin(tx))
+    grad[3] += mu_2 * (mu_2 * np.sin(tx) ** 2 + mu_1 * np.cos(tx) * np.sin(tx))
     grad[3] *= det_sigma
-    grad[3] -= x_inv_sigma_y_numerator * np.sin(x[4]) ** 2 * sigma_22
-    grad[3] -= x_inv_sigma_y_numerator * np.cos(x[4]) ** 2 * sigma_11
-    grad[3] -= x_inv_sigma_y_numerator * 2 * sigma_12 * np.sin(x[4]) * np.cos(x[4])
+    grad[3] -= x_inv_sigma_y_numerator * np.sin(tx) ** 2 * sigma_22
+    grad[3] -= x_inv_sigma_y_numerator * np.cos(tx) ** 2 * sigma_11
+    grad[3] -= x_inv_sigma_y_numerator * 2 * sigma_12 * np.sin(tx) * np.cos(tx)
     grad[3] /= det_sigma**2 + 1e-8
     grad[3] += (
-        np.sin(x[4]) ** 2 * sigma_22
-        + np.cos(x[4]) ** 2 * sigma_11
-        + 2 * sigma_12 * np.sin(x[4]) * np.cos(x[4])
+        np.sin(tx) ** 2 * sigma_22
+        + np.cos(tx) ** 2 * sigma_11
+        + 2 * sigma_12 * np.sin(tx) * np.cos(tx)
     ) / det_sigma
+    grad[3] *= sign_h
 
-    grad[4] = (x[3] - x[2]) * (
-        2 * mu_1 * mu_2 * np.cos(2 * x[4]) - (mu_1**2 - mu_2**2) * np.sin(2 * x[4])
+    grad[4] = (hx - wx) * (
+        2 * mu_1 * mu_2 * np.cos(2 * tx) - (mu_1**2 - mu_2**2) * np.sin(2 * tx)
     )
     grad[4] *= det_sigma
-    grad[4] -= x_inv_sigma_y_numerator * (x[3] - x[2]) * np.sin(2 * x[4]) * sigma_22
-    grad[4] -= x_inv_sigma_y_numerator * (x[2] - x[3]) * np.sin(2 * x[4]) * sigma_11
-    grad[4] += x_inv_sigma_y_numerator * 2 * sigma_12 * (x[2] - x[3]) * np.cos(2 * x[4])
+    grad[4] -= x_inv_sigma_y_numerator * (hx - wx) * np.sin(2 * tx) * sigma_22
+    grad[4] -= x_inv_sigma_y_numerator * (wx - hx) * np.sin(2 * tx) * sigma_11
+    grad[4] += x_inv_sigma_y_numerator * 2 * sigma_12 * (wx - hx) * np.cos(2 * tx)
     grad[4] /= det_sigma**2 + 1e-8
     grad[4] += (
-        (x[3] - x[2]) * np.sin(2 * x[4]) * sigma_22
-        + (x[2] - x[3]) * np.sin(2 * x[4]) * sigma_11
-        - 2 * sigma_12 * (x[2] - x[3]) * np.cos(2 * x[4])
+        (hx - wx) * np.sin(2 * tx) * sigma_22
+        + (wx - hx) * np.sin(2 * tx) * sigma_11
+        - 2 * sigma_12 * (wx - hx) * np.cos(2 * tx)
     ) / det_sigma
     grad[4] *= angle_sign
 
