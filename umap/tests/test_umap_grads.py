@@ -310,13 +310,17 @@ def test_symmetric_kl_does_not_modify_inputs(func):
         ([0, 0, 1, 2, 2.29], [0, 0, 3, 4, -1.2]),
         ([1, -2, 0.7, 2.4, -2.29], [-0.5, 1, 1.3, 0.9, 2.6]),
         ([0, 0, 1, 2, 3.0], [0, 0, 3, 4, 0.0]),
+        ([0.5, -0.3, -1.5, -2.0, 2.1], [-0.2, 0.7, -1.2, 0.8, 2.4]),
     ],
 )
 def test_gaussian_energy_gradient(x, y):
-    x, y = np.array(x, dtype=np.float64), np.array(y, dtype=np.float64)
-    _, analytic_grad = dist.gaussian_energy_grad(x.copy(), y.copy())
+    x0, y0 = np.array(x, dtype=np.float64), np.array(y, dtype=np.float64)
+    x_in, y_in = x0.copy(), y0.copy()
+    _, analytic_grad = dist.gaussian_energy_grad(x_in, y_in)
+    np.testing.assert_array_equal(x_in, x0)
+    np.testing.assert_array_equal(y_in, y0)
     numeric_grad = numerical_gradient(
-        lambda z: dist.gaussian_energy_grad(z, y.copy())[0], x
+        lambda z: dist.gaussian_energy_grad(z, y0)[0], x0
     )
     np.testing.assert_allclose(analytic_grad, numeric_grad, rtol=1e-5, atol=1e-6)
 
