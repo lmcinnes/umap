@@ -5425,6 +5425,8 @@ def _optimize_layout_aligned_euclidean_single_epoch(
     for i in range(max_n_edges):
         for m in embedding_order:
             if i < epoch_of_next_sample[m].shape[0] and epoch_of_next_sample[m][i] <= n:
+                a_m = a[m]
+                b_m = b[m]
                 j = heads[m][i]
                 k = tails[m][i]
 
@@ -5434,8 +5436,8 @@ def _optimize_layout_aligned_euclidean_single_epoch(
                 dist_squared = rdist(current, other)
 
                 if dist_squared > 0.0:
-                    grad_coeff = -2.0 * a * b * pow(dist_squared, b - 1.0)
-                    grad_coeff /= a * pow(dist_squared, b) + 1.0
+                    grad_coeff = -2.0 * a_m * b_m * pow(dist_squared, b_m - 1.0)
+                    grad_coeff /= a_m * pow(dist_squared, b_m) + 1.0
                 else:
                     grad_coeff = 0.0
 
@@ -5500,9 +5502,9 @@ def _optimize_layout_aligned_euclidean_single_epoch(
                     dist_squared = rdist(current, other)
 
                     if dist_squared > 0.0:
-                        grad_coeff = 2.0 * gamma * b
+                        grad_coeff = 2.0 * gamma * b_m
                         grad_coeff /= (0.001 + dist_squared) * (
-                            a * pow(dist_squared, b) + 1
+                            a_m * pow(dist_squared, b_m) + 1
                         )
                     elif j == k:
                         continue
@@ -5986,7 +5988,11 @@ def optimize_layout_aligned_euclidean(
     The modern aligned momentum and Adam epoch kernels above are experimental
     and intentionally undispatched. In particular, their accumulation and
     regularization behavior has not established parity with this objective.
+
+    ``a`` and ``b`` may each be a single value or one value per embedding.
     """
+    a = np.broadcast_to(a, len(heads)).astype(np.float64)
+    b = np.broadcast_to(b, len(heads)).astype(np.float64)
     dim = head_embeddings[0].shape[1]
     alpha = initial_alpha
 

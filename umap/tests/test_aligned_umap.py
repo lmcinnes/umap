@@ -155,6 +155,59 @@ def test_aligned_update_with_new_n_epochs(aligned_iris, aligned_iris_relations):
     assert model.mappers_[-1].n_epochs == 30
 
 
+def mean_nn_distance(embedding):
+    dmat = pairwise_distances(embedding)
+    np.fill_diagonal(dmat, np.inf)
+    return dmat.min(axis=1).mean()
+
+
+@pytest.mark.parametrize(
+    "tight, spread_out",
+    [
+        ({"min_dist": 0.0}, {"min_dist": 0.99}),
+        ({"spread": 1.0}, {"spread": 3.0}),
+        ({"a": 10.0, "b": 0.9}, {"a": 0.1, "b": 0.9}),
+    ],
+)
+def test_aligned_layout_uses_curve_params(
+    aligned_iris, aligned_iris_relations, tight, spread_out
+):
+    data, _ = aligned_iris
+    tight_model, spread_model = [
+        AlignedUMAP(random_state=42, n_epochs=100, **params).fit(
+            data[:3], relations=aligned_iris_relations[:2]
+        )
+        for params in (tight, spread_out)
+    ]
+    for i in range(3):
+        assert mean_nn_distance(spread_model.embeddings_[i]) > 1.2 * mean_nn_distance(
+            tight_model.embeddings_[i]
+        )
+
+
+def test_aligned_per_model_min_dist(aligned_iris, aligned_iris_relations):
+    data, _ = aligned_iris
+    params = {"random_state": 42, "n_epochs": 100}
+    uniform = AlignedUMAP(min_dist=0.0, **params).fit(
+        data[:3], relations=aligned_iris_relations[:2]
+    )
+    mixed = AlignedUMAP(min_dist=[0.0, 0.0, 0.99], **params).fit(
+        data[:3], relations=aligned_iris_relations[:2]
+    )
+    assert mean_nn_distance(mixed.embeddings_[2]) > 1.2 * mean_nn_distance(
+        uniform.embeddings_[2]
+    )
+
+    uniform.update(data[3], relations=aligned_iris_relations[2])
+    spread_out = pickle.loads(pickle.dumps(uniform))
+    # Same fitted slices, different min_dist for the appended one only
+    uniform.update(data[4], relations=aligned_iris_relations[3])
+    spread_out.update(data[4], relations=aligned_iris_relations[3], min_dist=0.99)
+    assert mean_nn_distance(spread_out.embeddings_[4]) > 1.2 * mean_nn_distance(
+        uniform.embeddings_[4]
+    )
+
+
 @pytest.mark.skip(reason="Temporarily disable")
 def test_aligned_update_array_error(aligned_iris, aligned_iris_relations):
     data, target = aligned_iris

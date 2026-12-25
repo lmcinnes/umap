@@ -6,6 +6,10 @@ Some notes on new features in various releases
 Changes since 0.6.0
 -------------------
 
+* ``AlignedUMAP`` now applies ``min_dist``, ``spread``, ``a`` and ``b``,
+  including per-dataset values, in the joint layout of ``fit`` and ``update``.
+  Previously the layout always used the curve for ``min_dist=0.1`` and
+  ``spread=1.0``.
 * With ``compatibility_layout=False``, UMAP tunes the optional RINND graph
   build for dense Euclidean and cosine data and uses RINND for supported
   sparse inputs when available. See :doc:`performance` for details.
