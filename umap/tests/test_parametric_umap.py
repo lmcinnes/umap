@@ -104,6 +104,29 @@ def test_global_loss(moon_dataset):
 
 
 @tf_only
+@pytest.mark.parametrize("repulsion_strength", [0.0, 5.0])
+def test_repulsion_strength_reaches_loss(moon_dataset, repulsion_strength):
+    embedder = ParametricUMAP(n_epochs=50, repulsion_strength=repulsion_strength)
+    embedder.fit(moon_dataset)
+
+    # All "from" points coincide, so shuffling the negatives changes nothing.
+    distances = np.array([0.5, 1.0, 2.0, 4.0], dtype=np.float32)
+    y_pred = {
+        "embedding_to": np.stack([distances, np.zeros_like(distances)], axis=1),
+        "embedding_from": np.zeros((4, 2), dtype=np.float32),
+    }
+    loss = embedder.parametric_model.compute_loss(y={}, y_pred=y_pred)
+
+    probabilities = 1.0 / (1.0 + embedder._a * distances ** (2 * embedder._b))
+    attraction = -np.log(probabilities)
+    repulsion = -np.log(1.0 - probabilities) * embedder.negative_sample_rate
+    expected = np.mean(attraction + repulsion_strength * repulsion) / (
+        1 + embedder.negative_sample_rate
+    )
+    np.testing.assert_allclose(loss, expected, rtol=1e-5)
+
+
+@tf_only
 def test_inverse_transform(moon_dataset):
     """tests inverse_transform"""
 
