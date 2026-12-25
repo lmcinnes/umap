@@ -316,6 +316,7 @@ class ParametricUMAP(UMAP):
             autoencoder_loss=self.autoencoder_loss,
             landmark_loss_fn=self.landmark_loss_fn,
             landmark_loss_weight=self.landmark_loss_weight,
+            repulsion_strength=self.repulsion_strength,
             # Not pickled; UMAPModel creates a fresh Adam when it is missing.
             optimizer=getattr(self, "keras_optimizer", None),
         )
@@ -1129,6 +1130,7 @@ class UMAPModel(keras.Model):
         autoencoder_loss=False,
         landmark_loss_fn=None,
         landmark_loss_weight=1.0,
+        repulsion_strength=1.0,
         name="umap_model",
     ):
         super().__init__(name=name)
@@ -1146,6 +1148,7 @@ class UMAPModel(keras.Model):
         self.autoencoder_loss = autoencoder_loss
         self.landmark_loss_fn = landmark_loss_fn
         self.landmark_loss_weight = landmark_loss_weight
+        self.repulsion_strength = repulsion_strength
 
         optimizer = optimizer or keras.optimizers.Adam(1e-3, clipvalue=4.0)
         self.compile(optimizer=optimizer)
@@ -1190,7 +1193,7 @@ class UMAPModel(keras.Model):
             losses.append(ops.cast(loss, dtype=keras.backend.floatx()))
 
         # umap loss
-        losses.append(self._umap_loss(y_pred))
+        losses.append(self._umap_loss(y_pred, self.repulsion_strength))
 
         # global correlation loss
         if self.global_correlation_loss_weight > 0:
