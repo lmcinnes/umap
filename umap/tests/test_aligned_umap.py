@@ -155,6 +155,31 @@ def test_aligned_update_with_new_n_epochs(aligned_iris, aligned_iris_relations):
     assert model.mappers_[-1].n_epochs == 30
 
 
+def test_aligned_update_with_disconnected_points():
+    # A jaccard row sharing no feature with the others is disconnected, and fit
+    # sets its embedding to NaN. update() must not spread that NaN.
+    rng = np.random.RandomState(0)
+    slices = [(rng.uniform(size=(60, 20)) < 0.35).astype(np.float32) for _ in range(4)]
+    for i, x in enumerate(slices):
+        x[:, -1] = 0
+        if i != 2:
+            x[i] = 0
+            x[i, -1] = 1
+    relation = {i: i for i in range(60)}
+
+    model = AlignedUMAP(
+        metric="jaccard", n_neighbors=10, n_epochs=20, random_state=42
+    ).fit(slices[:2], relations=[relation])
+    model.update(slices[2], relations=relation)
+    model.update(slices[3], relations=relation)
+
+    # Slice 2 has no disconnected point of its own
+    expected = [[0], [1], [], [3]]
+    for embedding, disconnected in zip(model.embeddings_, expected):
+        is_nan = np.isnan(embedding).any(axis=1)
+        np.testing.assert_array_equal(np.where(is_nan)[0], disconnected)
+
+
 @pytest.mark.skip(reason="Temporarily disable")
 def test_aligned_update_array_error(aligned_iris, aligned_iris_relations):
     data, target = aligned_iris
