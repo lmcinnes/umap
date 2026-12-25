@@ -180,6 +180,12 @@ def csr_unique(matrix, return_index=True, return_inverse=True, return_counts=Tru
     and the original matrix reconstructed via
     unique_matrix[inverse]
     """
+    # Compare mathematical rows, independent of explicitly stored zeros.
+    # Canonicalize a copy so duplicate entries can cancel without mutating input.
+    if not matrix.has_canonical_format or np.count_nonzero(matrix.data) != matrix.nnz:
+        matrix = matrix.copy()
+        matrix.sum_duplicates()
+        matrix.eliminate_zeros()
     lil_matrix = matrix.tolil()
     # Fill a 1D object array element by element: np.asarray would build a 2D
     # array when every row has the same number of non-zeros, and np.unique
