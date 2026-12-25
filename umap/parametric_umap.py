@@ -96,6 +96,19 @@ class ParametricUMAP(UMAP):
             How to weight the landmark loss relative to umap loss, by default 1.0
         keras_fit_kwargs : dict, optional
             additional arguments for model.fit (like callbacks), by default {}
+
+        Attributes
+        ----------
+        n_training_epochs : int
+            Number of epochs over the edges of the UMAP graph to train for,
+            by default 1. Set it after construction, before calling ``fit``.
+            This is different from ``n_epochs``.
+        loss_report_frequency : int
+            Number of Keras epochs that each training epoch is split into, to
+            report the loss more often, by default 10. Keras therefore shows
+            ``n_training_epochs * loss_report_frequency`` epochs, each covering
+            ``1 / loss_report_frequency`` of the edges. Set it after
+            construction, before calling ``fit``.
         """
         super().__init__(**kwargs)
 
