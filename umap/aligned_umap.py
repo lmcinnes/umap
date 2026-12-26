@@ -95,7 +95,7 @@ def expand_relations(relation_dicts, window_size=3):
     for i in range(result.shape[0]):
         for j in range(window_size):
             result_index = (window_size) + (j + 1)
-            if i + j + 1 >= len(relation_dicts):
+            if i + j + 1 > len(relation_dicts):
                 result[i, result_index] = np.full(max_n_samples, -1, dtype=np.int32)
             else:
                 mapping = np.arange(max_n_samples, dtype=np.int32)

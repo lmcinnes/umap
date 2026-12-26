@@ -189,7 +189,7 @@ _EXPAND_RELATIONS_WS3 = np.array(
             [-1, -1, -1, -1],
             [1, 2, 0, 3],
             [-1, 1, 0, 2],
-            [-1, -1, -1, -1],
+            [-1, 0, -1, 3],
         ],
         [
             [-1, -1, -1, -1],
@@ -197,7 +197,7 @@ _EXPAND_RELATIONS_WS3 = np.array(
             [2, 0, 1, 3],
             [-1, -1, -1, -1],
             [0, -1, 1, 2],
-            [-1, -1, -1, -1],
+            [-1, -1, 0, 3],
             [-1, -1, -1, -1],
         ],
         [
@@ -205,7 +205,7 @@ _EXPAND_RELATIONS_WS3 = np.array(
             [2, 1, 3, -1],
             [0, 2, 3, -1],
             [-1, -1, -1, -1],
-            [-1, -1, -1, -1],
+            [-1, 0, 3, -1],
             [-1, -1, -1, -1],
             [-1, -1, -1, -1],
         ],
@@ -231,12 +231,32 @@ def test_expand_relations_golden_ws3():
 
 @pytest.mark.parametrize(
     "window_size,shape,total",
-    [(1, (4, 3, 4), -9), (2, (4, 5, 4), -19), (3, (4, 7, 4), -45)],
+    [(1, (4, 3, 4), -4), (2, (4, 5, 4), -9), (3, (4, 7, 4), -30)],
 )
 def test_expand_relations_shape_and_sum(window_size, shape, total):
     result = expand_relations(_EXPAND_RELATIONS_INPUT, window_size=window_size)
     assert result.shape == shape
     assert int(result.sum()) == total
+
+
+def test_expand_relations_links_forward_to_the_last_dataset():
+    # n relations describe n + 1 datasets, so dataset i can reach i + j + 1 as
+    # long as that stays <= n. Identity relations make the expected links
+    # readable: each dataset should reach every neighbour on both sides.
+    relation_dicts = [{i: i for i in range(4)}] * 3
+    window_size = 3
+    result = expand_relations(relation_dicts, window_size=window_size)
+
+    reached = {
+        dataset: [
+            offset - window_size
+            for offset in range(2 * window_size + 1)
+            if offset != window_size and (result[dataset, offset] >= 0).any()
+        ]
+        for dataset in range(4)
+    }
+
+    assert reached == {0: [1, 2, 3], 1: [-1, 1, 2], 2: [-2, -1, 1], 3: [-3, -2, -1]}
 
 
 @pytest.mark.parametrize("compatibility_layout", [True, False])
