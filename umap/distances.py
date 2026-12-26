@@ -102,7 +102,7 @@ def standardised_euclidean_grad(x, y, sigma=_mock_ones):
     for i in range(x.shape[0]):
         result += (x[i] - y[i]) ** 2 / sigma[i]
     d = np.sqrt(result)
-    grad = (x - y) / (1e-6 + d * sigma)
+    grad = (x - y) / ((d if d > 0.0 else 1.0) * sigma)
     return d, grad
 
 
