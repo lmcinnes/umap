@@ -71,7 +71,7 @@ def euclidean_grad(x, y):
     for i in range(x.shape[0]):
         result += (x[i] - y[i]) ** 2
     d = np.sqrt(result)
-    grad = (x - y) / (1e-6 + d)
+    grad = (x - y) / (d if d > 0.0 else 1.0)
     return d, grad
 
 
