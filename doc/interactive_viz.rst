@@ -50,7 +50,7 @@ it on your own photo collection.
 .. image:: images/pixplot.png
    :width: 400px
 
-`PixPlot <https://dhlab.yale.edu/projects/pixplot/>`__
+`PixPlot <https://github.com/YaleDHLab/pix-plot>`__
 
 Thanks to Douglas Duhaime and the Digital Humanities lab at Yale.
 

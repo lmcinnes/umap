@@ -592,7 +592,7 @@ From Gorman et al.: "Data reported here are publicly available within
 the PAL-LTER data system (datasets #219, 220, and 221):
 http://oceaninformatics.ucsd.edu/datazoo/data/pallter/datasets. These
 data are additionally archived within the United States (US) LTER
-Network's Information System Data Portal: https://portal.lternet.edu/.
+Network's Information System Data Portal: https://portal.edirepository.org/.
 Individuals interested in using these data are therefore expected to
 follow the US LTER Network's Data Access Policy, Requirements and Use
 Agreement: https://lternet.edu/data-access-policy/."

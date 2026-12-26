@@ -26,16 +26,16 @@ jobs:
         image-name: [ubuntu-latest, windows-latest, macos-latest, ubuntu-26.04-arm]
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
         include:
-          - python-version: 3.11
-          - run_parametric_tests: true
-          - python-version: 3.12
-          - run_parametric_tests: true
-          - python-version: 3.13
-          - run_parametric_tests: true
-          - python-version: 3.14
-          - run_parametric_tests: false
-          - python-version: 3.15
-          - run_parametric_tests: false         
+          - python-version: "3.11"
+            run_parametric_tests: true
+          - python-version: "3.12"
+            run_parametric_tests: true
+          - python-version: "3.13"
+            run_parametric_tests: true
+          - python-version: "3.14"
+            run_parametric_tests: false
+          - python-version: "3.15"
+            run_parametric_tests: false
     steps:
     - name: checkout
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,9 +49,10 @@ jobs:
       if: ${{ matrix.run_parametric_tests }}
       run: |-
         uv sync --group cicd --extra plot --extra parametric_umap
+        uv run --no-sync python -c "import tensorflow; from umap.parametric_umap import ParametricUMAP"
     - name: Install package and dependencies (excluding parametric)
       if: ${{ !matrix.run_parametric_tests }}
       run: |-
         uv sync --group cicd --extra plot
     - name: Run tests
-      run: uv run pytest umap/tests --show-capture=no -v --disable-warnings
+      run: uv run --no-sync pytest umap/tests --show-capture=no -v --disable-warnings

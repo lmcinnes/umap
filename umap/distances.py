@@ -265,6 +265,8 @@ def weighted_minkowski(x, y, w=_mock_ones, p=2):
     then this represented a standardised Minkowski distance (and is
     equivalent to standardised Euclidean distance for p=1).
     """
+    if len(w) != len(x) or len(y) != len(x):
+        raise ValueError("weighted_minkowski requires one weight per feature")
     result = 0.0
     for i in range(x.shape[0]):
         result += w[i] * np.abs(x[i] - y[i]) ** p
@@ -283,6 +285,8 @@ def weighted_minkowski_grad(x, y, w=_mock_ones, p=2.0):
     then this represents a standardised Minkowski distance (and is
     equivalent to standardised Euclidean distance for p=1).
     """
+    if len(w) != len(x) or len(y) != len(x):
+        raise ValueError("weighted_minkowski requires one weight per feature")
     S = 0.0
     for i in range(x.shape[0]):
         S += w[i] * (np.abs(x[i] - y[i])) ** p
@@ -991,6 +995,8 @@ def sinkhorn_distance(
 
 @numba.njit(fastmath=FASTMATH_FLAGS)
 def spherical_gaussian_energy_grad(x, y):  # pragma: no cover
+    if len(x) != 3 or len(y) != 3:
+        raise ValueError("spherical_gaussian_energy requires 3 components")
     mu_1 = x[0] - y[0]
     mu_2 = x[1] - y[1]
 
@@ -1009,6 +1015,8 @@ def spherical_gaussian_energy_grad(x, y):  # pragma: no cover
 
 @numba.njit(fastmath=FASTMATH_FLAGS)
 def diagonal_gaussian_energy_grad(x, y):  # pragma: no cover
+    if len(x) != 4 or len(y) != 4:
+        raise ValueError("diagonal_gaussian_energy requires 4 components")
     mu_1 = x[0] - y[0]
     mu_2 = x[1] - y[1]
 
@@ -1032,7 +1040,7 @@ def diagonal_gaussian_energy_grad(x, y):  # pragma: no cover
     )
 
     dist = (m_dist / det + np.log(np.abs(det))) / 2.0 + np.log(2 * np.pi)
-    grad = np.empty(6, dtype=np.float32)
+    grad = np.empty(4, dtype=np.float32)
 
     grad[0] = (2 * sigma_22 * mu_1 - cross_term * mu_2) / (2 * det)
     grad[1] = (2 * sigma_11 * mu_2 - cross_term * mu_1) / (2 * det)
@@ -1044,6 +1052,8 @@ def diagonal_gaussian_energy_grad(x, y):  # pragma: no cover
 
 @numba.njit(fastmath=FASTMATH_FLAGS)
 def gaussian_energy_grad(x, y):  # pragma: no cover
+    if len(x) != 5 or len(y) != 5:
+        raise ValueError("gaussian_energy requires 5 components")
     mu_1 = x[0] - y[0]
     mu_2 = x[1] - y[1]
 
@@ -1056,6 +1066,9 @@ def gaussian_energy_grad(x, y):  # pragma: no cover
     y[3] = np.abs(y[3])
 
     # Ensure angle is in range -pi,pi
+    # d(arcsin(sin(t)))/dt = sign(cos(t)); the raw-angle sign is needed so the
+    # gradient w.r.t. the pre-wrap angle stays correct outside [-pi/2, pi/2].
+    angle_sign = np.sign(np.cos(x[4]))
     x[4] = np.arcsin(np.sin(x[4]))
     y[4] = np.arcsin(np.sin(y[4]))
 
@@ -1126,6 +1139,7 @@ def gaussian_energy_grad(x, y):  # pragma: no cover
         + (x[2] - x[3]) * np.sin(2 * x[4]) * sigma_11
         - 2 * sigma_12 * (x[2] - x[3]) * np.cos(2 * x[4])
     ) / det_sigma
+    grad[4] *= angle_sign
 
     return dist, grad
 

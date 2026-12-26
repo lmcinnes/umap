@@ -1,10 +1,8 @@
 import numpy as np
-import tempfile
 import pytest
 from sklearn.datasets import make_moons
 from sklearn.model_selection import train_test_split
-from numpy.testing import assert_array_almost_equal
-import platform
+from sklearn.metrics import pairwise_distances
 
 try:
     import tensorflow as tf
@@ -16,9 +14,6 @@ else:
     from umap.parametric_umap import ParametricUMAP, load_ParametricUMAP
 
 tf_only = pytest.mark.skipif(not IMPORT_TF, reason="TensorFlow >= 2.0 is not installed")
-not_windows = pytest.mark.skipif(
-    platform.system() == "Windows", reason="Windows file access issues"
-)
 
 
 @tf_only
@@ -179,31 +174,121 @@ def test_validation(moon_dataset):
     assert embedding.shape == (X_train.shape[0], 2)
 
 
-# @not_windows
-# @tf_only
-# def test_save_load(moon_dataset):
-#     """tests saving and loading"""
+@tf_only
+@pytest.mark.parametrize("reconstruct", [True, False])
+def test_save_load(tmp_path, reconstruct):
+    X = np.random.RandomState(42).rand(100, 4).astype(np.float32)
+    model = ParametricUMAP(
+        parametric_reconstruction=reconstruct,
+        n_epochs=10,
+        batch_size=32,
+        n_jobs=1,
+        keras_fit_kwargs={"verbose": 0},
+    ).fit(X)
+    embedding = model.transform(X)
+    model.save(tmp_path, verbose=False, exclude_raw_data=reconstruct)
+    restored = load_ParametricUMAP(tmp_path, verbose=False)
+    np.testing.assert_allclose(restored.transform(X), embedding, atol=1e-5)
+    assert restored.parametric_model.encoder is restored.encoder
+    assert restored.parametric_model.decoder is restored.decoder
+    if reconstruct:
+        assert not hasattr(restored, "_raw_data")
+        np.testing.assert_allclose(
+            restored.inverse_transform(embedding),
+            model.inverse_transform(embedding),
+            atol=1e-5,
+        )
+    else:
+        np.testing.assert_array_equal(restored._raw_data, X)
+        restored.fit(X)
+        np.testing.assert_allclose(
+            restored.transform(X), restored.embedding_, atol=1e-5
+        )
 
-#     embedder = ParametricUMAP()
-#     embedding = embedder.fit_transform(moon_dataset)
-#     # completes successfully
-#     assert embedding is not None
-#     assert embedding.shape == (moon_dataset.shape[0], 2)
 
-#     # Portable tempfile
-#     model_path = tempfile.mkdtemp(suffix="_umap_model")
+@tf_only
+@pytest.mark.parametrize("mode", ["embedding", "graph"])
+def test_fit_transform_precomputed(mode):
+    X = np.random.RandomState(31).rand(100, 4)
+    distances = pairwise_distances(X)
+    model = ParametricUMAP(
+        metric="precomputed",
+        transform_mode=mode,
+        n_epochs=10,
+        n_jobs=1,
+        keras_fit_kwargs={"verbose": 0},
+    )
+    result = model.fit_transform(X, precomputed_distances=distances)
+    assert model._X is X
+    np.testing.assert_allclose(model._raw_data, distances, atol=1e-6)
+    if mode == "embedding":
+        assert result.dtype == X.dtype
+        np.testing.assert_allclose(result, model.transform(X), atol=1e-5)
+    else:
+        assert result is model.graph_
 
-#     embedder.save(model_path)
-#     loaded_model = load_ParametricUMAP(model_path)
-#     assert loaded_model is not None
 
-#     loaded_embedding = loaded_model.transform(moon_dataset)
-#     assert_array_almost_equal(
-#         embedding,
-#         loaded_embedding,
-#         decimal=5,
-#         err_msg="Loaded model transform fails to match original embedding",
-#     )
+@tf_only
+@pytest.mark.parametrize("precomputed", [True, False])
+def test_exclude_raw_data(tmp_path, precomputed):
+    X = np.random.RandomState(42).rand(160, 5).astype(np.float32)
+    model = ParametricUMAP(
+        transform_mode="graph",
+        metric="precomputed" if precomputed else "euclidean",
+        force_approximation_algorithm=True,
+        nearest_neighbor_backend="pynndescent",
+        n_jobs=1,
+        reconstruction_validation=X,
+        keras_fit_kwargs={"validation_data": X},
+    )
+    model.fit(X, precomputed_distances=pairwise_distances(X) if precomputed else None)
+    model.prev_epoch_X = X[:10]
+    original = model._raw_data
+    index = model._knn_search_index
+    if not precomputed:
+        # Exercise both the fitted index and the user-provided cache aliases.
+        model.knn_search_index = index
+        model.precomputed_knn = (model._knn_indices, model._knn_dists, index)
+    model.save(tmp_path, verbose=False, exclude_raw_data=True)
+    restored = load_ParametricUMAP(tmp_path, verbose=False)
+    for name in (
+        "_raw_data",
+        "_X",
+        "_knn_search_index",
+        "knn_search_index",
+        "prev_epoch_X",
+        "reconstruction_validation",
+        "_knn_indices",
+        "_knn_dists",
+        "knn_indices",
+        "knn_dists",
+    ):
+        assert getattr(restored, name, None) is None
+    assert restored.precomputed_knn == (None, None, None)
+    assert not restored.keras_fit_kwargs
+    assert model._raw_data is original
+    assert model._knn_search_index is index
+    assert model.reconstruction_validation is X
+    if precomputed:
+        assert model._X is X
+    else:
+        assert model.precomputed_knn[2] is index
+        assert index._raw_data.shape == X.shape
+
+
+@tf_only
+def test_failed_save_keeps_training_data(tmp_path, monkeypatch):
+    X = np.random.RandomState(42).rand(50, 4).astype(np.float32)
+    model = ParametricUMAP(transform_mode="graph", n_jobs=1).fit(X)
+    original = model._raw_data
+
+    def fail(*args):
+        raise OSError("save failed")
+
+    monkeypatch.setattr("umap.parametric_umap.pickle.dump", fail)
+    with pytest.raises(OSError, match="save failed"):
+        model.save(tmp_path, verbose=False, exclude_raw_data=True)
+    assert model._raw_data is original
 
 
 @tf_only

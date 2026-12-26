@@ -201,9 +201,14 @@ class ParametricUMAP(UMAP):
                     "Precomputed distances must be supplied if metric \
                     is precomputed."
                 )
+            n_samples = np.shape(X)[0]
+            if np.shape(precomputed_distances) != (n_samples, n_samples):
+                raise ValueError(
+                    "precomputed_distances must have shape (n_samples, n_samples)"
+                )
             # prepare X for training the network
             self._X = X
-            # geneate the graph on precomputed distances
+            # generate the graph on precomputed distances
             return super().fit(
                 precomputed_distances, y, landmark_positions=landmark_positions
             )
@@ -241,42 +246,13 @@ class ParametricUMAP(UMAP):
             The desired position in low-dimensional space of each sample in X.
             Points that are not landmarks should have nan coordinates.
         """
-        if (self.prev_epoch_X is not None) & (landmark_positions is None):
-            # Add the landmark points for training, then make a landmark vector.
-            nan_array = np.empty(self.n_components)
-            nan_array.fill(np.nan)
-            landmark_positions = np.stack(
-                [nan_array] * X.shape[0] + list(self.transform(self.prev_epoch_X))
-            )
-            X = np.concatenate((X, self.prev_epoch_X))
-
-        if landmark_positions is not None:
-            len_X = len(X)
-            len_land = len(landmark_positions)
-            if len_X != len_land:
-                raise ValueError(
-                    f"Length of x = {len_X}, length of landmark_positions \
-                    = {len_land}, while it must be equal."
-                )
-
-        if self.metric == "precomputed":
-            if precomputed_distances is None:
-                raise ValueError(
-                    "Precomputed distances must be supplied if metric \
-                    is precomputed."
-                )
-            # prepare X for training the network
-            self._X = X
-            # generate the graph on precomputed distances
-            # landmark positions are cleaned up inside the
-            # .fit() component of .fit_transform()
-            return super().fit_transform(
-                precomputed_distances, y, landmark_positions=landmark_positions
-            )
-        else:
-            # landmark positions are cleaned up inside the
-            # .fit() component of .fit_transform()
-            return super().fit_transform(X, y, landmark_positions=landmark_positions)
+        self.fit(
+            X,
+            y,
+            precomputed_distances=precomputed_distances,
+            landmark_positions=landmark_positions,
+        )
+        return self._fit_transform_output(getattr(X, "dtype", None))
 
     def transform(self, X, batch_size=None):
         """Transform X into the existing embedded space and return that
@@ -316,6 +292,10 @@ class ParametricUMAP(UMAP):
         if self.parametric_reconstruction:
             return self.decoder.predict(
                 np.asanyarray(X), batch_size=self.batch_size, verbose=self.verbose
+            )
+        elif not hasattr(self, "_raw_data"):
+            raise ValueError(
+                "Non-parametric inverse_transform requires the original training data"
             )
         else:
             return super().inverse_transform(X)
@@ -459,68 +439,64 @@ class ParametricUMAP(UMAP):
         return embedding, {}
 
     def __getstate__(self):
-        # this function supports pickling, making sure that objects can be pickled
-        return dict(
-            (k, v)
-            for (k, v) in self.__dict__.items()
-            if should_pickle(k, v)
-            and k
-            not in ("keras_optimizer", "encoder", "decoder", "parametric_model")
-        )
+        return {
+            k: v
+            for k, v in self.__dict__.items()
+            if k not in ("keras_optimizer", "encoder", "decoder", "parametric_model")
+            and should_pickle(k, v)
+        }
 
     def save(self, save_location, verbose=True, exclude_raw_data=False):
+        """Save the estimator and Keras networks in an existing directory.
 
-        # save encoder
-        if self.encoder is not None:
-            encoder_output = os.path.join(save_location, "encoder.keras")
-            self.encoder.save(encoder_output)
-            if verbose:
-                print("Keras encoder model saved to {}".format(encoder_output))
-
-        # save decoder
-        if self.decoder is not None:
-            decoder_output = os.path.join(save_location, "decoder.keras")
-            self.decoder.save(decoder_output)
-            if verbose:
-                print("Keras decoder model saved to {}".format(decoder_output))
-
-        # save parametric_model
-        if self.parametric_model is not None:
-            parametric_model_output = os.path.join(
-                save_location, "parametric_model.keras"
-            )
-            self.parametric_model.save(parametric_model_output)
-            if verbose:
-                print("Keras full model saved to {}".format(parametric_model_output))
-
-        # Temporarily delete the raw data in the object, before saving it,
-        # backing it up in raw_data
-        raw_data = {}
+        With exclude_raw_data=True, omit input arrays, array initializations,
+        neighbor caches, search indexes, landmarks, reconstruction validation
+        data and Keras fit arguments. The graph, embedding and learned weights
+        remain in the export. Loading rebuilds the training model with a
+        fresh optimizer.
+        """
+        # Filter before pickling, without mutating the live estimator or index.
+        snapshot = object.__new__(type(self))
+        snapshot.__dict__ = self.__dict__.copy()
         if exclude_raw_data:
-            if hasattr(self, "_raw_data"):
-                raw_data["root"] = self._raw_data
-                del self._raw_data
-            if hasattr(self, "knn_search_index") and hasattr(
-                self.knn_search_index, "_raw_data"
+            for name in (
+                "_raw_data",
+                "_X",
+                "_knn_search_index",
+                "knn_search_index",
+                "_knn_indices",
+                "knn_indices",
+                "_knn_dists",
+                "knn_dists",
             ):
-                raw_data["knn"] = self.knn_search_index._raw_data
-                del self.knn_search_index._raw_data
+                snapshot.__dict__.pop(name, None)
+            snapshot.precomputed_knn = (None, None, None)
+            snapshot.prev_epoch_X = None
+            snapshot.reconstruction_validation = None
+            snapshot.keras_fit_kwargs = {}
+            if isinstance(self.init, np.ndarray):
+                snapshot.init = snapshot._init = "random"
 
-        # # save model.pkl (ignoring unpickleable warnings)
+        # Save the networks once. The training wrapper has no independent
+        # layers and must share these exact objects when training resumes.
+        snapshot._saved_networks = []
+        snapshot._saved_training_model = self.parametric_model is not None
+        for name in ("encoder", "decoder"):
+            network = getattr(self, name)
+            if network is not None:
+                path = os.path.join(save_location, name + ".keras")
+                network.save(path)
+                snapshot._saved_networks.append(name)
+                if verbose:
+                    print(f"Keras {name} model saved to {path}")
+
         with catch_warnings():
             filterwarnings("ignore")
             model_output = os.path.join(save_location, "model.pkl")
             with open(model_output, "wb") as output:
-                pickle.dump(self, output, pickle.HIGHEST_PROTOCOL)
+                pickle.dump(snapshot, output, pickle.HIGHEST_PROTOCOL)
             if verbose:
                 print("Pickle of ParametricUMAP model saved to {}".format(model_output))
-
-        # Restore the original raw data to the object in memory
-        if exclude_raw_data:
-            if "root" in raw_data:
-                self._raw_data = raw_data["root"]
-            if "knn" in raw_data:
-                self.knn_search_index._raw_data = raw_data["knn"]
 
     def add_landmarks(
         self,
@@ -1014,7 +990,8 @@ def should_pickle(key, val):
 def load_ParametricUMAP(save_location, verbose=True):
     """
     Load a parametric UMAP model consisting of a umap-learn UMAP object
-    and corresponding keras models.
+    and corresponding keras models. Only load directories from trusted
+    sources. Loading model.pkl can execute arbitrary code.
 
     Parameters
     ----------
@@ -1029,31 +1006,30 @@ def load_ParametricUMAP(save_location, verbose=True):
         Parametric UMAP objects
     """
 
-    ## Loads a ParametricUMAP model and its related keras models
-
     model_output = os.path.join(save_location, "model.pkl")
-    model = pickle.load((open(model_output, "rb")))
+    with open(model_output, "rb") as source:
+        model = pickle.load(source)
     if verbose:
         print("Pickle of ParametricUMAP model loaded from {}".format(model_output))
 
-    # load encoder
-    encoder_output = os.path.join(save_location, "encoder.keras")
-    if os.path.exists(encoder_output):
-        model.encoder = keras.models.load_model(encoder_output)
-        if verbose:
-            print("Keras encoder model loaded from {}".format(encoder_output))
+    # Older exports do not list the networks. For new ones, ignore stale
+    # Keras files left over from a previous save to the same directory.
+    networks = model.__dict__.pop("_saved_networks", None)
+    model.encoder = model.decoder = model.parametric_model = None
+    for name in ("encoder", "decoder"):
+        path = os.path.join(save_location, name + ".keras")
+        saved = os.path.exists(path) if networks is None else name in networks
+        if saved:
+            setattr(model, name, keras.models.load_model(path))
+            if verbose:
+                print(f"Keras {name} model loaded from {path}")
 
-    # load decoder
-    decoder_output = os.path.join(save_location, "decoder.keras")
-    if os.path.exists(decoder_output):
-        model.decoder = keras.models.load_model(decoder_output)
-        print("Keras decoder model loaded from {}".format(decoder_output))
-
-    # load parametric_model
-    parametric_model_output = os.path.join(save_location, "parametric_model")
-    if os.path.exists(parametric_model_output):
-        model.parametric_model = keras.models.load_model(parametric_model_output)
-        print("Keras full model loaded from {}".format(parametric_model_output))
+    trained = model.__dict__.pop(
+        "_saved_training_model", model.encoder is not None and hasattr(model, "_a")
+    )
+    if trained:
+        model._define_model()
+        model.keras_optimizer = model.parametric_model.optimizer
 
     return model
 

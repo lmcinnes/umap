@@ -3,7 +3,7 @@ import pytest
 from scipy.sparse import csr_matrix
 from sklearn.metrics import pairwise_distances
 
-from umap import UMAP
+from umap import UMAP, umap_
 
 pytestmark = [
     pytest.mark.filterwarnings("ignore:precomputed_knn.*:UserWarning"),
@@ -129,3 +129,88 @@ def test_precomputed_knn_invalid_cache_falls_back(
     expected = fit_with_neighbors(data, (None, None, None), compatibility_layout)
 
     np.testing.assert_array_equal(actual.graph_.toarray(), expected.graph_.toarray())
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_indices",
+        "missing_distances",
+        "flat",
+        "mismatch",
+        "float_indices",
+        "bad_distance_dtype",
+        "too_negative",
+        "too_large",
+        "unsigned_overflow",
+    ],
+)
+def test_invalid_neighbors_rejected_before_graph_kernels(neighbors, case, monkeypatch):
+    data, _, indices, dists = neighbors
+    indices = indices.copy()
+    if case == "missing_indices":
+        indices = None
+    elif case == "missing_distances":
+        dists = None
+    elif case == "flat":
+        indices, dists = indices.ravel(), dists.ravel()
+    elif case == "mismatch":
+        dists = dists[:, :-1]
+    elif case == "float_indices":
+        indices = indices.astype(float)
+    elif case == "bad_distance_dtype":
+        dists = dists.astype(object)
+    elif case == "too_negative":
+        indices[0, 0] = -2
+    elif case == "too_large":
+        indices[0, 0] = len(data)
+    else:
+        indices = indices.astype(np.uint64)
+        indices[0, 0] = np.iinfo(np.uint64).max
+
+    def unexpected_dispatch(*args, **kwargs):
+        pytest.fail("Invalid input reached a graph kernel")
+
+    monkeypatch.setattr(umap_, "smooth_knn_dist", unexpected_dispatch)
+    with pytest.raises(ValueError, match="knn_"):
+        fit_with_neighbors(data, (indices, dists), False)
+    with pytest.raises(ValueError, match="knn_"):
+        umap_.fuzzy_simplicial_set(
+            data,
+            5,
+            None,
+            "euclidean",
+            knn_indices=indices,
+            knn_dists=dists,
+            compatibility_layout=False,
+        )
+
+
+def test_unsigned_neighbor_indices_support_pruning(neighbors):
+    data, _, indices, distances = neighbors
+    cache = (indices.astype(np.uint32), np.ceil(distances).astype(np.int32))
+    model = fit_with_neighbors(data, cache, False, disconnection_distance=2.0)
+    pruned = cache[1][:, :5] >= 2
+    assert pruned.any()
+    assert (model._knn_indices[pruned] == -1).all()
+    assert np.isinf(model._knn_dists[pruned]).all()
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_dense_precomputed_cutoff_preserves_input(neighbors, read_only):
+    _, distances, _, _ = neighbors
+    original = distances.copy()
+    data = original.copy()
+    data.flags.writeable = not read_only
+    model = fit_with_neighbors(
+        data, (None, None), False, metric="precomputed", disconnection_distance=2.1
+    )
+    np.testing.assert_array_equal(data, original)
+    assert np.all(original[model.graph_.nonzero()] < 2.1)
+
+
+def test_sparse_precomputed_truncates_neighbors(neighbors):
+    data = csr_matrix(neighbors[1][:4, :4])
+    with pytest.warns(UserWarning, match="truncating"):
+        model = fit_with_neighbors(data, (None, None), False, metric="precomputed")
+    assert model._knn_indices.shape == (4, 3)

@@ -6,6 +6,9 @@ Some notes on new features in various releases
 Changes since 0.6.0
 -------------------
 
+* With ``compatibility_layout=False``, UMAP tunes the optional RINND graph
+  build for dense Euclidean and cosine data and uses RINND for supported
+  sparse inputs when available. See :doc:`performance` for details.
 * ``init_rescale`` gains ``"balance"``, which is now the default. The
   initialization is scaled to where the layout's attractive and repulsive
   forces do equal work on it, instead of to a target span that depends only
