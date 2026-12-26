@@ -331,15 +331,15 @@ def test_hard_negative_scale_adaptation_default():
 
 # Umap Clusterability
 def test_blobs_cluster_compatibility_mode():
-    data, labels = make_blobs(n_samples=500, n_features=10, centers=5)
-    embedding = UMAP(n_epochs=100, compatibility_layout=True).fit_transform(data)
+    data, labels = make_blobs(n_samples=500, n_features=10, centers=5, random_state=0)
+    embedding = UMAP(n_epochs=100, compatibility_layout=True, random_state=0).fit_transform(data)
     assert adjusted_rand_score(labels, KMeans(5).fit_predict(embedding)) == 1.0
 
 
 # Umap Clusterability
 def test_blobs_cluster_compatibility_optimizer():
-    data, labels = make_blobs(n_samples=500, n_features=10, centers=5)
-    embedding = UMAP(n_epochs=100, optimizer="compatibility").fit_transform(data)
+    data, labels = make_blobs(n_samples=500, n_features=10, centers=5, random_state=0)
+    embedding = UMAP(n_epochs=100, optimizer="compatibility", random_state=0).fit_transform(data)
     assert adjusted_rand_score(labels, KMeans(5).fit_predict(embedding)) == 1.0
 
 
