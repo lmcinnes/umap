@@ -2178,8 +2178,11 @@ def simplicial_set_embedding(
             * 'recursive': use label propagation for hierarchical initialization.
             * A numpy array of initial embedding positions.
 
-    random_state: numpy RandomState or equivalent
-        A state capable being used as a numpy random state.
+    random_state: int, RandomState instance or None
+        If int, random_state is the seed used by the random number generator;
+        If RandomState instance, random_state is the random number generator;
+        If None, the random number generator is the RandomState instance used
+        by ``np.random``.
 
     metric: string or callable
         The metric used to measure distance in high dimensional space; used if
@@ -2210,9 +2213,19 @@ def simplicial_set_embedding(
         Whether to use the faster code specialised for euclidean output metrics
 
     parallel: bool (optional, default False)
-        Whether to run the computation using numba parallel.
-        Running in parallel is non-deterministic, and is not used
-        if a random seed has been set, to ensure reproducibility.
+        Whether to run the ``'compatibility'`` optimizer using numba parallel
+        when ``euclidean_output=True``. Calling ``simplicial_set_embedding``
+        directly honors this flag when ``euclidean_output=True`` (including
+        with ``compatibility_layout=False`` and ``optimizer='compatibility'``)
+        even when ``random_state`` is provided, and parallel execution of the
+        compatibility optimizer is non-deterministic. When
+        ``euclidean_output=False``, ``optimize_layout_generic`` runs the
+        ``'compatibility'`` optimizer serially without ``parallel``.
+        ``UMAP.fit`` and ``UMAP.transform`` pass
+        ``parallel=self.random_state is None``, while composite model
+        operators (``__mul__``, ``__add__``, and ``__sub__``) pass
+        ``parallel=False``. The ``'adam'`` and ``'momentum'`` optimizers
+        always run in parallel.
 
     good_initialization: bool or None (optional, default None)
         Internal override for optimizer schedule selection. If None, infer
@@ -2303,6 +2316,7 @@ def simplicial_set_embedding(
         is turned on, this dictionary includes local radii in the original
         data (``rad_orig``) and in the embedding (``rad_emb``).
     """
+    random_state = check_random_state(random_state)
     compatibility_layout, optimizer = _resolve_layout_options(
         compatibility_layout, optimizer
     )

@@ -1147,3 +1147,90 @@ def test_transform_ignores_disconnected_training_points(compatibility_layout):
     assert np.argmin(np.linalg.norm(data - query, axis=1)) == len(data) - 1
 
     assert np.isfinite(model.transform(query)).all()
+
+
+@pytest.fixture(scope="module")
+def _simplicial_set_embedding_inputs():
+    data, _ = make_blobs(n_samples=60, n_features=5, centers=3, random_state=0)
+    data = data.astype(np.float32)
+    dmat = pairwise_distances(data)
+    graph, _, _ = umap_module.fuzzy_simplicial_set(
+        dmat, 10, np.random.RandomState(0), "precomputed"
+    )
+    a, b = umap_module.find_ab_params(1.0, 0.1)
+    return data, graph, a, b
+
+
+def _embed_simplicial_set(inputs, init, random_state, parallel, n_epochs=10):
+    data, graph, a, b = inputs
+    embedding, _ = umap_module.simplicial_set_embedding(
+        data,
+        graph,
+        2,
+        1.0,
+        a,
+        b,
+        1.0,
+        5,
+        n_epochs,
+        init,
+        random_state,
+        "euclidean",
+        {},
+        False,
+        {},
+        False,
+        parallel=parallel,
+    )
+    return embedding
+
+
+@pytest.mark.parametrize("init", ["random", "spectral", "recursive"])
+@pytest.mark.parametrize("parallel", [False, True])
+def test_simplicial_set_embedding_accepts_none_and_int_random_state(
+    _simplicial_set_embedding_inputs, init, parallel
+):
+    embedding_none = _embed_simplicial_set(
+        _simplicial_set_embedding_inputs, init, None, parallel
+    )
+    assert embedding_none.shape == (60, 2)
+    assert np.isfinite(embedding_none).all()
+
+    embedding_int = _embed_simplicial_set(
+        _simplicial_set_embedding_inputs, init, 42, parallel
+    )
+    assert embedding_int.shape == (60, 2)
+    assert np.isfinite(embedding_int).all()
+
+    if not parallel:
+        embedding_rs = _embed_simplicial_set(
+            _simplicial_set_embedding_inputs,
+            init,
+            np.random.RandomState(42),
+            False,
+        )
+        np.testing.assert_array_equal(embedding_int, embedding_rs)
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_simplicial_set_embedding_forwards_parallel_with_random_state(
+    _simplicial_set_embedding_inputs, monkeypatch, parallel
+):
+    captured = []
+    original = umap_module.optimize_layout_euclidean
+
+    def capture_layout(*args, **kwargs):
+        captured.append(kwargs["parallel"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(umap_module, "optimize_layout_euclidean", capture_layout)
+
+    _embed_simplicial_set(
+        _simplicial_set_embedding_inputs,
+        "random",
+        np.random.RandomState(42),
+        parallel,
+        n_epochs=5,
+    )
+
+    assert captured == [parallel]

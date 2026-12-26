@@ -3269,9 +3269,11 @@ def optimize_layout_euclidean(
     negative_sample_rate: int (optional, default 5)
         Number of negative samples to use per positive sample.
     parallel: bool (optional, default False)
-        Whether to run the computation using numba parallel.
-        Running in parallel is non-deterministic, and is not used
-        if a random seed has been set, to ensure reproducibility.
+        Whether to run the ``'compatibility'`` optimizer using numba
+        parallel. Calling ``optimize_layout_euclidean`` directly honors this
+        flag regardless of ``rng_state`` or ``random_state``, and parallel
+        execution of the compatibility optimizer is non-deterministic. The
+        ``'adam'`` and ``'momentum'`` optimizers always run in parallel.
     verbose: bool (optional, default False)
         Whether to report information on the current progress of the algorithm.
     densmap_kwds: dict (optional, default None)
