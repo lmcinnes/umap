@@ -1402,7 +1402,9 @@ def discrete_metric_simplicial_set_intersection(
     simplicial_set: sparse matrix
         The resulting intersected fuzzy simplicial set.
     """
-    simplicial_set = simplicial_set.tocoo()
+    # Both intersection kernels reweight edges in place. Keep the input
+    # graph available for repeated fits with different labels.
+    simplicial_set = simplicial_set.tocoo(copy=True)
 
     if metric is not None:
         # We presume target is now a 2d array, with each row being a

@@ -1,7 +1,11 @@
 import operator
 
-from umap import UMAP
+import numpy as np
 import pytest
+import scipy.sparse
+
+from umap import UMAP
+from umap.umap_ import discrete_metric_simplicial_set_intersection
 
 try:
     # works for sklearn>=0.22
@@ -137,3 +141,16 @@ def test_composite_densmap_models(iris, op):
     assert combined.embedding_.shape == (iris.data.shape[0], 2)
     assert not combined.densmap
     assert not combined.output_dens
+
+
+@pytest.mark.parametrize("fmt", ["csr", "coo"])
+def test_discrete_intersection_preserves_graph(fmt):
+    weights = np.array([[0, 1, 0.5], [1, 0, 0.25], [0.5, 0.25, 0]], dtype=np.float32)
+    graph = scipy.sparse.csr_matrix(weights).asformat(fmt)
+    labels = np.array([0, 0, 1])
+
+    first = discrete_metric_simplicial_set_intersection(graph, labels)
+    np.testing.assert_array_equal(graph.toarray(), weights)
+    second = discrete_metric_simplicial_set_intersection(graph, labels)
+    np.testing.assert_allclose(second.toarray(), first.toarray())
+    np.testing.assert_array_equal(graph.toarray(), weights)
