@@ -480,7 +480,7 @@ def optimize_layout_euclidean_single_epoch_momentum(
 ):
     use_radial_table = radial_table.shape[0] > 0
     n_from_vertices = csr_indptr.shape[0] - 1
-    transform_mode = n_from_vertices != n_vertices
+    transform_mode = head_embedding is not tail_embedding
     # At least 200 candidates, but never more than the reference embedding
     # holds; otherwise the window start would be negative (out-of-bounds).
     negative_selection_range = min(n_vertices, max(200, negative_selection_range))
@@ -623,7 +623,7 @@ def optimize_small_layout_euclidean_single_epoch_momentum(
     exclude_graph_neighbors=False,
 ):
     n_from_vertices = csr_indptr.shape[0] - 1
-    transform_mode = n_from_vertices != n_vertices
+    transform_mode = head_embedding is not tail_embedding
     for node_idx in numba.prange(n_from_vertices):
         from_node = from_node_order[node_idx]
         current = head_embedding[from_node]
@@ -842,7 +842,7 @@ def optimize_layout_euclidean_single_epoch_adam(
         negative_sample_scaling = negative_selection_range / n_vertices
     else:
         negative_sample_scaling = negative_sample_scale
-    transform_mode = from_node_order.shape[0] != to_node_order.shape[0]
+    transform_mode = head_embedding is not tail_embedding
     for block_start in range(0, n_from_vertices, block_size):
         block_end = min(block_start + block_size, n_from_vertices)
         for raw_idx in numba.prange(block_start, block_end):
@@ -992,7 +992,7 @@ def optimize_small_layout_euclidean_single_epoch_adam(
     exclude_graph_neighbors=False,
 ):
     n_from_vertices = csr_indptr.shape[0] - 1
-    transform_mode = from_node_order.shape[0] != to_node_order.shape[0]
+    transform_mode = head_embedding is not tail_embedding
     for raw_idx in numba.prange(n_from_vertices):
         node_idx = from_node_order[raw_idx]
         if transform_mode:
@@ -2112,7 +2112,7 @@ def _projection_order_and_source_ranks(head_embedding, tail_embedding, random_st
     dim = head_embedding.shape[1]
     projection_direction = random_state.randn(dim)
     projection_direction /= np.linalg.norm(projection_direction)
-    symmetric = head_embedding.shape[0] == tail_embedding.shape[0]
+    symmetric = head_embedding is tail_embedding
     # A numba projection rather than np.dot: a threaded BLAS dot leaves idle
     # OpenBLAS threads spinning, and limiting BLAS threads every epoch costs
     # more than the projection itself.
@@ -2144,7 +2144,7 @@ def _projection_order_and_source_ranks(head_embedding, tail_embedding, random_st
     if not all_distinct:
         to_node_order = np.argsort(tail_projection).astype(np.int32)
 
-    if head_embedding.shape[0] == tail_embedding.shape[0]:
+    if symmetric:
         source_ranks = np.empty(head_embedding.shape[0], dtype=np.int32)
         source_ranks[to_node_order] = np.arange(tail_embedding.shape[0], dtype=np.int32)
     else:
@@ -3088,7 +3088,7 @@ def _radial_table_adam_epoch(
         negative_sample_scaling = negative_selection_range / n_vertices
     else:
         negative_sample_scaling = negative_sample_scale
-    transform_mode = head_embedding.shape[0] != tail_embedding.shape[0]
+    transform_mode = head_embedding is not tail_embedding
     hash_negatives = negative_hash_key >= 0 and negative_selection_range >= n_vertices
     hash_key = _splitmix64(np.uint64(max(0, negative_hash_key)))
     use_window = (
@@ -3411,6 +3411,7 @@ def optimize_layout_euclidean(
         return head_embedding
 
     dim = head_embedding.shape[1]
+    transform_mode = head_embedding is not tail_embedding
     negative_selection_range = resolve_negative_selection_range(
         n_vertices, negative_selection_range
     )
@@ -3482,7 +3483,7 @@ def optimize_layout_euclidean(
         epoch_of_next_sample = epochs_per_sample.copy()
     updates = np.zeros((head_embedding.shape[0], dim), dtype=np.float32)
     node_order = np.arange(head_embedding.shape[0], dtype=np.int32)
-    if tail_embedding.shape[0] != head_embedding.shape[0] or optimizer == "adam":
+    if transform_mode or optimizer == "adam":
         to_node_order = np.arange(tail_embedding.shape[0], dtype=np.int32)
     else:
         to_node_order = node_order
@@ -3772,21 +3773,16 @@ def optimize_layout_euclidean(
                 )
             _finalize_update_buffer(updates, "momentum", momentum_schedule[n])
             random_state.shuffle(node_order)
-            if tail_embedding.shape[0] != head_embedding.shape[0]:
-                if negative_selection_range_schedule[n] < n_vertices:
-                    to_node_order, source_ranks = _projection_order_and_source_ranks(
-                        head_embedding, tail_embedding, random_state
-                    )
-                else:
-                    random_state.shuffle(to_node_order)
-            elif negative_selection_range_schedule[n] < n_vertices:
+            if negative_selection_range_schedule[n] < n_vertices:
                 to_node_order, source_ranks = _projection_order_and_source_ranks(
                     head_embedding, tail_embedding, random_state
                 )
+            elif transform_mode:
+                random_state.shuffle(to_node_order)
         elif optimizer == "adam":
             if (
                 negative_sample_scale_adaptation_samples > 0
-                and head_embedding.shape[0] == tail_embedding.shape[0]
+                and not transform_mode
                 and negative_selection_range_schedule[n] < n_vertices
                 and 10 <= n <= n_epochs // 2
                 and n % 10 == 0
@@ -5017,7 +5013,7 @@ def optimize_layout_generic(
     # In transform mode CSR rows index new/source points while negative samples
     # index the existing reference embedding, so the two permutations differ.
     from_node_order = np.arange(head_embedding.shape[0], dtype=np.int32)
-    if head_embedding.shape[0] == n_vertices:
+    if head_embedding is tail_embedding:
         to_node_order = from_node_order
     else:
         to_node_order = np.arange(n_vertices, dtype=np.int32)
