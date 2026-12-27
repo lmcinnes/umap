@@ -5642,6 +5642,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                 fit_data, X, random_state, ensure_all_finite
             )
             if self.densmap or self.output_dens:
+                self._densmap_kwds["n_neighbors"] = self._n_neighbors
                 self._densmap_kwds["graph_dists"] = self.graph_dists_
 
         if self.transform_mode == "embedding":
@@ -5700,6 +5701,8 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
 
     def _update_graph(self, fit_data, X, random_state, ensure_all_finite):
         """Extend the graph in vertex order and return neighbors for initialization."""
+        # Reapply the limit from fit() now that the graph has more vertices.
+        n_neighbors = min(self.n_neighbors, fit_data.shape[0] - 1)
         if self._small_data and fit_data.shape[0] < 4096:
             try:
                 # sklearn pairwise_distances fails for callable metric on sparse data
@@ -5738,7 +5741,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             # Initialise the new points from the same neighbours the graph uses
             knn_indices, knn_dists, _ = nearest_neighbors(
                 dmat,
-                self._n_neighbors,
+                n_neighbors,
                 "precomputed",
                 self._metric_kwds,
                 self.angular_rp_forest,
@@ -5750,8 +5753,12 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         else:
             graph_data = fit_data
             nn_metric = self._nn_metric()
-            # PyNNDescent does not support incremental updates on sparse data.
-            if self._small_data or self._sparse_data:
+            # PyNNDescent cannot update sparse data or change the index width in place.
+            if (
+                self._small_data
+                or self._sparse_data
+                or self._knn_indices.shape[1] != n_neighbors
+            ):
                 self._small_data = False
                 (
                     self._knn_indices,
@@ -5759,7 +5766,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     self._knn_search_index,
                 ) = nearest_neighbors(
                     fit_data,
-                    self._n_neighbors,
+                    n_neighbors,
                     nn_metric,
                     self._metric_kwds,
                     self.angular_rp_forest,
@@ -5799,7 +5806,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             self.graph_dists_,
         ) = fuzzy_simplicial_set(
             graph_data,
-            self._n_neighbors,
+            n_neighbors,
             random_state,
             nn_metric,
             self._metric_kwds,
@@ -5813,6 +5820,7 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
             self.densmap or self.output_dens,
             compatibility_layout=self._compatibility_layout,
         )
+        self._n_neighbors = n_neighbors
         return knn_indices
 
     def __setstate__(self, state):
