@@ -750,6 +750,40 @@ def test_umap_update(iris, iris_subset_model, iris_selection, iris_model):
     assert new_model.transform(new_model._raw_data.copy()) is new_model.embedding_
 
 
+def test_update_restores_truncated_n_neighbors():
+    data = np.random.default_rng(42).normal(size=(40, 4)).astype(np.float32)
+    params = dict(n_neighbors=15, random_state=42, n_jobs=1, compatibility_layout=True)
+    # With only two samples the sole neighbor is the point itself, so the
+    # initial graph has no edges. Adding samples should reconnect it.
+    model = UMAP(init="random", n_epochs=10, **params).fit(data[:2])
+    model.update(data[2:])
+
+    expected = UMAP(transform_mode="graph", **params).fit(data)
+    assert model._n_neighbors == model.n_neighbors
+    np.testing.assert_allclose(model.graph_.toarray(), expected.graph_.toarray())
+    assert np.isfinite(model.embedding_).all()
+
+
+def test_update_grows_neighbor_index_with_unique_samples():
+    data = np.random.default_rng(42).normal(size=(30, 4)).astype(np.float32)
+    model = UMAP(
+        n_neighbors=10,
+        unique=True,
+        transform_mode="graph",
+        force_approximation_algorithm=True,
+        nearest_neighbor_backend="pynndescent",
+        compatibility_layout=True,
+        random_state=42,
+        n_jobs=1,
+    ).fit(data[:6])
+
+    # The limit depends on the number of graph vertices, not the raw row count.
+    model.update(np.repeat(data[6:8], 4, axis=0))
+    assert model._knn_indices.shape == (8, 7)
+    model.update(data[8:])
+    assert model._knn_indices.shape == (30, 10)
+
+
 def test_umap_update_large(
     iris, iris_subset_model_large, iris_selection, iris_model_large
 ):
