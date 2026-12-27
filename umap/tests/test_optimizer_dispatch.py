@@ -444,8 +444,7 @@ def test_projection_ranks_for_equal_size_transform_match_insertion_points(with_o
     n = 2_000
     tail = rng.randn(n, 2).astype(np.float32)
     if with_outlier:
-        tail[17] = 1e6  # trigger exact-argsort fallback
-    # Shift head away from tail so symmetric tail ranks cannot match insertion ranks.
+        tail[17] = 1e6
     head = (rng.randn(n, 2) + 3.0).astype(np.float32)
     head_plus_1 = np.vstack([head, head[:1]])
 
@@ -487,8 +486,9 @@ def test_equal_size_adam_transform_matches_larger_batch(monkeypatch, use_radial_
     X_test_plus_1 = X_all[n_train:]
     X_test = X_test_plus_1[:n_train]
 
-    # b=2.0 disables the radial table so both large Adam kernels are covered.
-    extra = {} if use_radial_table else {"a": 1.5, "b": 2.0}
+    if not use_radial_table:
+        monkeypatch.setattr(layouts, "_repulsion_table_key", lambda *args, **kwargs: None)
+
     model = UMAP(
         n_neighbors=10,
         n_epochs=60,
@@ -499,8 +499,22 @@ def test_equal_size_adam_transform_matches_larger_batch(monkeypatch, use_radial_
         exclude_graph_neighbors=True,
         random_state=42,
         transform_seed=42,
-        **extra,
     ).fit(X_train)
+
+    kernel_attr = (
+        "_radial_table_adam_epoch"
+        if use_radial_table
+        else "optimize_layout_euclidean_single_epoch_adam"
+    )
+    original_kernel = getattr(layouts, kernel_attr)
+    kernel_calls = 0
+
+    def spy_kernel(*args, **kwargs):
+        nonlocal kernel_calls
+        kernel_calls += 1
+        return original_kernel(*args, **kwargs)
+
+    monkeypatch.setattr(layouts, kernel_attr, spy_kernel)
 
     adaptation_calls = []
     original_ratio = layouts._sample_negative_force_ratio
@@ -512,6 +526,7 @@ def test_equal_size_adam_transform_matches_larger_batch(monkeypatch, use_radial_
     monkeypatch.setattr(layouts, "_sample_negative_force_ratio", spy_ratio)
 
     emb_equal = model.transform(X_test)
+    assert kernel_calls > 0
     assert adaptation_calls == []
 
     emb_plus_1 = model.transform(X_test_plus_1)
@@ -539,9 +554,7 @@ def test_equal_size_transform_kernels_match_larger_batch(kernel_name):
     tail = rng.normal(scale=2.0, size=(n, dim)).astype(np.float32)
     head_base = (rng.normal(scale=2.0, size=(n + 1, dim)) + 1.5).astype(np.float32)
 
-    # Single directed edge per source to (i + 1) % n so reference vertex i is
-    # never a graph neighbor of source i and must remain eligible as a negative.
-    def build_graph(n_from):
+    def build_shifted_ring_graph(n_from):
         indptr = np.arange(n_from + 1, dtype=np.int32)
         indices = np.array([(i + 1) % n for i in range(n_from)], dtype=np.int32)
         data = np.ones(n_from, dtype=np.float32)
@@ -551,14 +564,12 @@ def test_equal_size_transform_kernels_match_larger_batch(kernel_name):
     to_order = np.arange(n - 1, -1, -1, dtype=np.int32)
     ranks_full = np.full(n + 1, n // 2, dtype=np.int32)
     a, b, gamma = 1.577, 0.895, 1.0
-    # Enough negatives per firing that self-index collisions (to_node == from_node)
-    # occur across sources when exclude_graph_neighbors=True.
     epoch = 10
     neg_rate = 30.0
 
     def run_once(n_from):
         head = head_base[:n_from].copy()
-        indptr, indices, data, eps = build_graph(n_from)
+        indptr, indices, data, eps = build_shifted_ring_graph(n_from)
         epn = eps / neg_rate
         next_neg = epn.copy()
         next_sample = eps.copy()
@@ -749,20 +760,22 @@ def test_equal_size_momentum_transform_uses_transform_mode(
         transform_seed=42,
     ).fit(X_train)
 
-    observed = []
-    if n_train <= 1024:
-        kernel_attr = "optimize_small_layout_euclidean_single_epoch_momentum"
-        from_idx, to_idx, ranks_idx = 17, 18, None
-    else:
-        kernel_attr = "optimize_layout_euclidean_single_epoch_momentum"
-        from_idx, to_idx, ranks_idx = 16, 17, 18
+    import inspect
 
+    observed = []
+    kernel_attr = (
+        "optimize_small_layout_euclidean_single_epoch_momentum"
+        if n_train <= 1024
+        else "optimize_layout_euclidean_single_epoch_momentum"
+    )
     original_kernel = getattr(layouts, kernel_attr)
+    kernel_sig = inspect.signature(original_kernel.py_func)
 
     def spy_kernel(*args, **kwargs):
-        from_order = args[from_idx]
-        to_order = args[to_idx]
-        ranks = args[ranks_idx].copy() if ranks_idx is not None else None
+        bound = kernel_sig.bind(*args, **kwargs).arguments
+        from_order = bound["from_node_order"]
+        to_order = bound["to_node_order"]
+        ranks = bound["source_ranks"].copy() if "source_ranks" in bound else None
         observed.append(
             (from_order is to_order, from_order.copy(), to_order.copy(), ranks)
         )
@@ -775,19 +788,15 @@ def test_equal_size_momentum_transform_uses_transform_mode(
     equal_calls = list(observed)
     observed.clear()
 
-    emb_plus_1 = model.transform(X_test_plus_1)
-    assert np.isfinite(emb_plus_1).all()
-    plus_1_calls = list(observed)
-
     assert len(equal_calls) >= 2
     assert all(not aliased for aliased, _, _, _ in equal_calls)
     if negative_selection_range == 1.0:
-        # After epoch 0, full-range transform shuffles from_node_order and
-        # to_node_order independently.
         _, from_1, to_1, _ = equal_calls[1]
         assert not np.array_equal(from_1, to_1)
     else:
-        # Epoch 0 uses initial projection ranks before any node_order shuffle.
+        emb_plus_1 = model.transform(X_test_plus_1)
+        assert np.isfinite(emb_plus_1).all()
+        plus_1_calls = list(observed)
         _, _, _, ranks_equal_0 = equal_calls[0]
         _, _, _, ranks_plus_1_0 = plus_1_calls[0]
         np.testing.assert_array_equal(ranks_equal_0, ranks_plus_1_0[:n_train])
@@ -795,6 +804,7 @@ def test_equal_size_momentum_transform_uses_transform_mode(
 
 @pytest.mark.parametrize("optimizer", MODERN_OPTIMIZERS)
 def test_equal_size_generic_transform_separates_node_orders(monkeypatch, optimizer):
+    import inspect
     from umap import layouts
 
     n_train = 80
@@ -809,13 +819,14 @@ def test_equal_size_generic_transform_separates_node_orders(monkeypatch, optimiz
     X_test = X_all[n_train:]
 
     kernel_attr = f"_optimize_layout_generic_single_epoch_{optimizer}"
-    from_idx, to_idx = (18, 19) if optimizer == "momentum" else (22, 23)
     original_kernel = getattr(layouts, kernel_attr)
+    kernel_sig = inspect.signature(original_kernel.py_func)
     observed = []
 
     def spy_kernel(*args, **kwargs):
-        from_order = args[from_idx]
-        to_order = args[to_idx]
+        bound = kernel_sig.bind(*args, **kwargs).arguments
+        from_order = bound["from_node_order"]
+        to_order = bound["to_node_order"]
         observed.append((from_order is to_order, from_order.copy(), to_order.copy()))
         return original_kernel(*args, **kwargs)
 
