@@ -2176,7 +2176,8 @@ def simplicial_set_embedding(
             * 'random': assign initial embedding positions at random.
             * 'pca': use the first n_components from PCA applied to the input data.
             * 'recursive': use label propagation for hierarchical initialization.
-            * A numpy array of initial embedding positions.
+            * A numpy array of initial embedding positions, with one row per
+                vertex of ``graph``.
 
     random_state: numpy RandomState or equivalent
         A state capable being used as a numpy random state.
@@ -2433,6 +2434,13 @@ def simplicial_set_embedding(
     else:
         init_data = np.array(init)
         if len(init_data.shape) == 2:
+            # The compiled layout kernels do not check bounds.
+            if init_data.shape[0] != n_vertices:
+                raise ValueError(
+                    "init must have the same number of rows as the number of "
+                    f"vertices in graph, got {init_data.shape[0]} rows for "
+                    f"{n_vertices} vertices"
+                )
             if np.unique(init_data, axis=0).shape[0] < init_data.shape[0]:
                 from sklearn.neighbors import KDTree  # deferred: costly at import
 

@@ -229,6 +229,10 @@ def test_init_row_count_validation():
     # Too few rows is rejected too.
     with pytest.raises(ValueError, match="same number of rows"):
         UMAP(init=rng.normal(size=(10, 2)).astype(np.float32), n_epochs=10).fit_transform(data)
+    # The embedding step, which other libraries call directly, rejects it too.
+    model = UMAP(n_epochs=10).fit(data)
+    with pytest.raises(ValueError, match="same number of rows"):
+        model._fit_embed_data(data, 10, rng.normal(size=(10, 2)), rng)
 
     # A correctly sized init still fits, including when duplicates are removed:
     # the init is aligned with the deduplicated rows and the result is mapped
