@@ -3088,6 +3088,13 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
         If None, the random number generator is the RandomState instance used
         by `np.random`.
 
+        A fixed seed makes the fit reproducible, but the compatibility layout
+        can only deliver that on a single thread: ``n_jobs`` is overridden to
+        1 with a warning when ``compatibility_layout=True`` and a seed is set.
+        The Adam and momentum optimizers are reproducible in parallel, so they
+        keep the requested ``n_jobs``. The reproducibility page in the docs has
+        the measurements behind this.
+
     metric_kwds: dict (optional, default None)
         Arguments to pass on to the metric, such as ``{"p": 3}`` for
         ``minkowski`` or ``{"vinv": inv_cov}`` for ``mahalanobis``. See
