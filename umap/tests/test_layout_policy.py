@@ -122,6 +122,20 @@ def test_seeded_fits_are_reproducible(blobs, kwargs):
     np.testing.assert_array_equal(first, second)
 
 
+@pytest.mark.parametrize("compatibility_layout", [True, False])
+def test_layout_leaves_fitted_graph_intact(blobs, compatibility_layout):
+    # The layout drops weak edges from its own working copy of the graph;
+    # graph_ must still hold every edge of the fuzzy simplicial set.
+    fitted = _fit(blobs, random_state=7, compatibility_layout=compatibility_layout)
+    graph_only = _fit(
+        blobs,
+        random_state=7,
+        compatibility_layout=compatibility_layout,
+        transform_mode="graph",
+    )
+    assert (fitted.graph_ != graph_only.graph_).nnz == 0
+
+
 NEW_IN_0_6 = (
     "compatibility_layout",
     "optimizer",
