@@ -73,7 +73,9 @@ def component_layout(
     from sklearn.metrics.pairwise import _VALID_METRICS as SKLEARN_PAIRWISE_VALID_METRICS  # deferred: costly at import
     if data is None:
         # We don't have data to work with; just guess
-        return np.random.random(size=(n_components, dim)) * 10.0
+        if not isinstance(random_state, (np.random.Generator, np.random.RandomState)):
+            random_state = np.random.default_rng(seed=random_state)
+        return random_state.uniform(low=0.0, high=10.0, size=(n_components, dim))
 
     component_centroids = np.empty((n_components, data.shape[1]), dtype=np.float64)
 

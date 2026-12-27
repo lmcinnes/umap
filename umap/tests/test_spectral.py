@@ -61,3 +61,27 @@ def test_spectral_layout_small_graph(dim):
         layout = spectral_layout(data, graph, dim, random_state=42)
     assert layout.shape == (3, dim)
     assert np.all(np.isfinite(layout))
+
+
+def test_component_layout_without_data_uses_random_state():
+    # more components than 2 * dim and no data: the meta layout is drawn at random
+    triangle = scipy.sparse.coo_matrix(np.ones((3, 3)) - np.eye(3))
+    graph = scipy.sparse.block_diag([triangle] * 6, format="coo")
+    layouts = []
+    for global_seed in [1, 2]:
+        np.random.seed(global_seed)
+        layouts.append(
+            spectral_layout(None, graph, 2, random_state=np.random.RandomState(0))
+        )
+    np.testing.assert_array_equal(layouts[0], layouts[1])
+
+
+@pytest.mark.parametrize("random_state", [42, None])
+def test_component_layout_without_data_accepts_a_seed(random_state):
+    # K5 components are large enough to get their own spectral layout
+    k5 = scipy.sparse.coo_matrix(np.ones((5, 5)) - np.eye(5))
+    graph = scipy.sparse.block_diag([k5] * 6, format="coo")
+    with catch_warnings(record=True):
+        layout = spectral_layout(None, graph, 2, random_state=random_state)
+    assert layout.shape == (30, 2)
+    assert np.all(np.isfinite(layout))
