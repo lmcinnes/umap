@@ -22,6 +22,29 @@ not_windows = pytest.mark.skipif(
 
 
 @tf_only
+@pytest.mark.parametrize("fmt", ["csr", "coo"])
+def test_get_graph_elements_preserves_input(fmt):
+    from scipy.sparse import coo_matrix
+
+    from umap.parametric_umap import get_graph_elements
+
+    graph = coo_matrix(
+        ([1.0, 0.125, 0.125], ([0, 1, 1], [1, 0, 0])), shape=(2, 2)
+    ).asformat(fmt)
+    original = graph.copy()
+
+    # At two epochs the combined weight of 0.25 is below the cutoff.
+    pruned, *_ = get_graph_elements(graph, n_epochs=2)
+    np.testing.assert_array_equal(pruned.toarray(), [[0, 1], [0, 0]])
+    np.testing.assert_array_equal(graph.data, original.data)
+    np.testing.assert_array_equal(graph.toarray(), original.toarray())
+
+    # Reusing the same graph with a larger budget must retain both edges.
+    retained, *_ = get_graph_elements(graph, n_epochs=8)
+    np.testing.assert_array_equal(retained.toarray(), original.toarray())
+
+
+@tf_only
 @pytest.mark.parametrize("a,b", [(1.0, 1.0), (1.577, 0.895)])
 @pytest.mark.parametrize("graph_probability", [0.0, 0.25, 1.0])
 @pytest.mark.parametrize("repulsion_strength", [0.0, 1.0, 2.0])

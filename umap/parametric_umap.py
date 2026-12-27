@@ -628,7 +628,8 @@ def get_graph_elements(graph_, n_epochs):
     ### should we remove redundancies () here??
     # graph_ = remove_redundant_edges(graph_)
 
-    graph = graph_.tocoo()
+    # Duplicate reduction and pruning must not modify the fitted graph.
+    graph = graph_.tocoo(copy=True)
     # eliminate duplicate entries by summing them together
     graph.sum_duplicates()
     # number of vertices in dataset
