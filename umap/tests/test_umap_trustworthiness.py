@@ -1,6 +1,6 @@
 import pytest
 from umap import UMAP
-from umap.validation import trustworthiness_vector
+from umap.validation import _exclude_self, trustworthiness_vector
 from sklearn.datasets import make_blobs
 from sklearn.metrics import pairwise_distances
 import numpy as np
@@ -194,3 +194,19 @@ def test_trustworthiness_vector_matches_sklearn():
     for k in range(1, max_k + 1):
         expected = trustworthiness(data, embedding, n_neighbors=k)
         np.testing.assert_allclose(trust[k], expected, rtol=1e-10)
+
+
+def test_trustworthiness_vector_duplicate_embedding():
+    # Rows 0 and 5 are each other's nearest neighbors, not their own.
+    data = np.array([0.0, 1.0, 4.0, 10.0, 19.0, 31.0])[:, None]
+    embedding = np.array([0.0, 1.0, 1.25, 10.0, 10.25, 0.0])[:, None]
+    actual = trustworthiness_vector(data, embedding, max_k=1)
+    expected = trustworthiness(data, embedding, n_neighbors=1)
+    np.testing.assert_allclose(actual[1], expected)
+
+
+def test_exclude_self_with_tied_neighbors():
+    # Self first, in the middle, last, or outside the returned neighbors.
+    indices = np.array([[0, 2, 1], [3, 1, 0], [1, 0, 2], [2, 1, 0]])
+    expected = np.array([[2, 1], [3, 0], [1, 0], [2, 1]])
+    np.testing.assert_array_equal(_exclude_self(indices), expected)

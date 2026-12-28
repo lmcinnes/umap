@@ -69,14 +69,20 @@ def make_trustworthiness_calculator(metric):  # pragma: no cover
     return trustworthiness_vector_lowmem
 
 
+def _exclude_self(indices):
+    # With ties, the query point can appear anywhere or be absent entirely.
+    keep = indices != np.arange(indices.shape[0])[:, None]
+    keep[:, -1] = ~keep[:, :-1].all(axis=1)
+    return indices[keep].reshape(indices.shape[0], indices.shape[1] - 1)
+
+
 def trustworthiness_vector(
     source, embedding, max_k, metric="euclidean"
 ):  # pragma: no cover
     tree = KDTree(embedding, metric=metric)
-    # Query one extra neighbour, since the closest one is the point itself
+    # Query one extra neighbor so we can exclude the query point by index.
     indices_embedded = tree.query(embedding, k=max_k + 1, return_distance=False)
-    # Drop the actual point itself
-    indices_embedded = indices_embedded[:, 1:]
+    indices_embedded = _exclude_self(indices_embedded)
 
     dist = named_distances[metric]
 
