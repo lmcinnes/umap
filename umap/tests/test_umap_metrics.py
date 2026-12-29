@@ -1,5 +1,6 @@
 import numpy as np
 import numba
+import scipy.sparse
 import scipy.stats
 from numpy.testing import (
     assert_allclose,
@@ -8,6 +9,7 @@ from numpy.testing import (
 )
 import umap.distances as dist
 import umap.sparse as spdist
+from umap import UMAP
 
 import re
 from sklearn.metrics import pairwise_distances
@@ -649,6 +651,29 @@ def test_sparse_hellinger(sparse_spatial_data):
     assert (
         test_matrix is not None
     ), "Pairwise Special Metric with LL Dirichlet metric failed"
+
+
+def test_ll_dirichlet_empty_rows():
+    empty = np.zeros(4, dtype=np.float32)
+    counts = np.array([2.0, 0.0, 1.0, 3.0], dtype=np.float32)
+
+    for x, y, expected in (
+        (empty, empty, 0.0),
+        (empty, counts, 1e8),
+        (counts, empty, 1e8),
+    ):
+        (ind1,), (ind2,) = np.nonzero(x), np.nonzero(y)
+        assert dist.ll_dirichlet(x, y) == expected
+        assert spdist.sparse_ll_dirichlet(ind1, x[ind1], ind2, y[ind2]) == expected
+
+
+@pytest.mark.parametrize("to_input", [np.asarray, scipy.sparse.csr_matrix])
+def test_ll_dirichlet_fit_with_empty_row(to_input):
+    counts = np.random.RandomState(42).poisson(1.0, (30, 12)).astype(np.float32)
+    counts[-1] = 0.0
+
+    model = UMAP(metric="ll_dirichlet", n_neighbors=5, n_epochs=11, random_state=42)
+    assert np.all(np.isfinite(model.fit_transform(to_input(counts))))
 
 
 def test_grad_metrics_match_metrics(spatial_data, spatial_distances):

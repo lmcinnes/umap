@@ -834,6 +834,11 @@ def ll_dirichlet(data1, data2):
     n1 = np.sum(data1)
     n2 = np.sum(data2)
 
+    if n1 == 0 and n2 == 0:
+        return 0.0
+    elif n1 == 0 or n2 == 0:
+        return 1e8
+
     log_b = 0.0
     self_denom1 = 0.0
     self_denom2 = 0.0
