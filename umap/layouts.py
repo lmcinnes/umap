@@ -4548,7 +4548,6 @@ def _optimize_layout_generic_single_epoch(
     locals={
         "grad_d": numba.types.float32,
         "dist_output": numba.types.float32,
-        "grad_dist_output": numba.types.float64[::1],
         "grad_coeff": numba.types.float32,
         "w_l": numba.types.float32,
         "from_node": numba.types.intp,
@@ -4670,7 +4669,6 @@ def _optimize_layout_generic_single_epoch_momentum(
     locals={
         "grad_d": numba.types.float32,
         "dist_output": numba.types.float32,
-        "grad_dist_output": numba.types.float64[::1],
         "grad_coeff": numba.types.float32,
         "w_l": numba.types.float32,
         "from_node": numba.types.intp,

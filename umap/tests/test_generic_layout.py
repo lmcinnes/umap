@@ -42,15 +42,17 @@ def generic_model(optimizer, **kwargs):
     return UMAP(**parameters)
 
 
+# The gradient of haversine is float64, the one of cosine is float32.
+@pytest.mark.parametrize("output_metric", ("haversine", "cosine"))
 @pytest.mark.parametrize("optimizer", MODERN_OPTIMIZERS)
-def test_modern_generic_fit_and_asymmetric_transform(optimizer, capsys):
+def test_modern_generic_fit_and_asymmetric_transform(optimizer, output_metric, capsys):
     data, _ = make_blobs(
         n_samples=150,
         n_features=6,
         centers=4,
         random_state=42,
     )
-    model = generic_model(optimizer).fit(data[:120])
+    model = generic_model(optimizer, output_metric=output_metric).fit(data[:120])
 
     transformed = model.transform(data[120:])
 
