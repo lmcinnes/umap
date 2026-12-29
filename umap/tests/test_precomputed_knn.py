@@ -214,3 +214,55 @@ def test_sparse_precomputed_truncates_neighbors(neighbors):
     with pytest.warns(UserWarning, match="truncating"):
         model = fit_with_neighbors(data, (None, None), False, metric="precomputed")
     assert model._knn_indices.shape == (4, 3)
+
+
+def assert_sparse_graph_matches_dense(distances, stored, compatibility_layout):
+    data = csr_matrix((distances[stored], np.nonzero(stored)), shape=distances.shape)
+    sparse, dense = (
+        fit_with_neighbors(
+            matrix, (None, None), compatibility_layout, metric="precomputed"
+        )
+        for matrix in (data, distances)
+    )
+    np.testing.assert_array_equal(sparse.graph_.toarray(), dense.graph_.toarray())
+
+
+@pytest.mark.parametrize("compatibility_layout", [True, False])
+@pytest.mark.parametrize("stored_diagonal", [False, True])
+def test_sparse_precomputed_matches_dense(
+    neighbors, compatibility_layout, stored_diagonal
+):
+    # https://github.com/lmcinnes/umap/issues/864
+    # The last two samples are duplicates. They are far from the others so that
+    # no other sample has them tied for its last neighbor.
+    data = np.vstack((neighbors[0], np.full((2, 4), 10, dtype=np.float32)))
+    distances = pairwise_distances(data)
+    stored = ~np.eye(len(data), dtype=bool) | stored_diagonal
+    assert_sparse_graph_matches_dense(distances, stored, compatibility_layout)
+
+
+@pytest.mark.parametrize("n_samples", [2, 3, 4])
+def test_tiny_sparse_precomputed_matches_dense(neighbors, n_samples):
+    distances = neighbors[1][:n_samples, :n_samples]
+    with pytest.warns(UserWarning, match="truncating"):
+        assert_sparse_graph_matches_dense(distances, distances > 0, True)
+
+
+def test_sparse_precomputed_counts_sample_as_its_own_neighbor():
+    # Every row stores 4 distances, in unsorted order, and none to the sample
+    # itself, which is the first of its 5 neighbors.
+    samples = np.arange(30)[:, None]
+    others = (samples + [2, -1, 1, -2]) % 30
+    data = csr_matrix(
+        (np.tile([2.0, 1.0, 1.0, 2.0], 30), others.ravel(), np.arange(0, 121, 4))
+    )
+    assert not data.has_sorted_indices
+
+    model = fit_with_neighbors(data, (None, None), True, metric="precomputed")
+    np.testing.assert_array_equal(model._knn_indices[:, :1], samples)
+    np.testing.assert_array_equal(np.sort(model._knn_indices[:, 1:]), np.sort(others))
+    np.testing.assert_array_equal(model._knn_dists, [[0, 1, 1, 2, 2]] * 30)
+
+    too_few = csr_matrix(np.eye(30, k=1) + np.eye(30, k=-1))
+    with pytest.raises(ValueError, match="fewer than n_neighbors distances"):
+        fit_with_neighbors(too_few, (None, None), True, metric="precomputed")

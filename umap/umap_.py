@@ -4403,6 +4403,9 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     (X_indexed.shape[0], self._n_neighbors), dtype=int
                 )
                 self._knn_dists = np.zeros(self._knn_indices.shape, dtype=float)
+                # Each sample is its own nearest neighbor, but a sparse matrix
+                # usually doesn't store that zero distance.
+                self._knn_indices[:, 0] = np.arange(X_indexed.shape[0])
                 X_indptr = X_indexed.indptr
                 X_indices = X_indexed.indices
                 X_data = X_indexed.data
@@ -4411,20 +4414,21 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     row_start, row_end = X_indptr[row_id], X_indptr[row_id + 1]
                     row_data = X_data[row_start:row_end]
                     row_indices = X_indices[row_start:row_end]
-                    if len(row_data) < self._n_neighbors:
+                    # Column 0 is already filled if the sample itself is not stored.
+                    start = 0 if row_id in row_indices else 1
+                    k = self._n_neighbors - start
+                    if len(row_data) < k:
                         raise ValueError(
                             "Some rows contain fewer than n_neighbors distances!"
                         )
                     # argpartition selects the k smallest in O(d) vs O(d·log d) for argsort.
                     # Partition at k - 1 so a row with exactly k distances is valid.
-                    row_nn_data_indices = np.argpartition(
-                        row_data, self._n_neighbors - 1
-                    )[: self._n_neighbors]
+                    row_nn_data_indices = np.argpartition(row_data, k - 1)[:k]
                     row_nn_data_indices = row_nn_data_indices[
                         np.argsort(row_data[row_nn_data_indices])
                     ]
-                    self._knn_indices[row_id] = row_indices[row_nn_data_indices]
-                    self._knn_dists[row_id] = row_data[row_nn_data_indices]
+                    self._knn_indices[row_id, start:] = row_indices[row_nn_data_indices]
+                    self._knn_dists[row_id, start:] = row_data[row_nn_data_indices]
             else:
                 self._knn_indices = self.knn_indices
                 self._knn_dists = self.knn_dists
