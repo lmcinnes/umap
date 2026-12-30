@@ -360,8 +360,9 @@ def mahalanobis_grad(x, y, vinv=_mock_identity):
             grad_tmp[i] += vinv[i, j] * diff[j]
         result += tmp * diff[i]
     dist = np.sqrt(result)
-    grad = grad_tmp / (1e-6 + dist)
-    return dist, grad
+    if dist == 0.0:
+        return dist, np.zeros_like(grad_tmp)
+    return dist, grad_tmp / dist
 
 
 @numba.njit()

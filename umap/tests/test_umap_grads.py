@@ -266,6 +266,26 @@ def test_mahalanobis_gradient(dim):
     )
 
 
+def test_mahalanobis_gradient_at_small_distance():
+    vinv = np.array([[4.0, 1.0], [1.0, 2.0]])
+    x = np.array([1e-7, 0.0])
+    y = np.zeros(2)
+
+    distance, grad = dist.mahalanobis_grad(x, y, vinv)
+    expected = numerical_grad_x(
+        dist.mahalanobis_f64, x, y, eps=1e-12, dist_kwargs={"vinv": vinv}
+    )
+    np.testing.assert_allclose(distance, 2e-7)
+    np.testing.assert_allclose(grad, expected, rtol=1e-6)
+
+
+def test_mahalanobis_gradient_at_coincident_points():
+    x = np.array([1.0, 2.0])
+    distance, grad = dist.mahalanobis_grad(x, x, np.eye(2))
+    assert distance == 0.0
+    np.testing.assert_array_equal(grad, np.zeros_like(x))
+
+
 @pytest.mark.parametrize("dim", [4, 16, 64])
 def test_softmax_hellinger_gradient(
     dim,
