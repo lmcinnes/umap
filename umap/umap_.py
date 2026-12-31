@@ -3126,7 +3126,8 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
 
     target_metric_kwds: dict (optional, default None)
         Keyword argument to pass to the target metric when performing
-        supervised dimension reduction. If None then no arguments are passed on.
+        supervised dimension reduction. For the ordinal metric, ``support_size``
+        defaults to half the range of the target values (or 1 for a constant target).
 
     target_weight: float (optional, default 0.5)
         weighting factor between data topology and target topology. A value of
@@ -4669,15 +4670,14 @@ class UMAP(BaseEstimator, ClassNamePrefixFeaturesOutMixin):
                     scale = 2.5 * (1.0 / (1.0 - self.target_weight))
                 else:
                     scale = 1.0e12
-                # self.graph_ = discrete_metric_simplicial_set_intersection(
-                #     self.graph_,
-                #     y_,
-                #     metric=self.target_metric,
-                #     metric_kws=self.target_metric_kwds,
-                #     metric_scale=scale
-                # )
-
                 metric_kws = dist.get_discrete_params(y_, self.target_metric)
+                if (
+                    self.target_metric == "ordinal"
+                    and "support_size" in self._target_metric_kwds
+                ):
+                    metric_kws["support_size"] = self._target_metric_kwds[
+                        "support_size"
+                    ]
 
                 self.graph_ = discrete_metric_simplicial_set_intersection(
                     self.graph_,
