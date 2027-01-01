@@ -188,6 +188,16 @@ def sparse_binary_check(metric, sparse_binary_data):
 # --------------------
 
 
+@pytest.mark.parametrize("a, b", [(0.0, 1e-10), (0.5, 0.5 + 1e-10), (0.0, 0.75)])
+def test_poincare_distances_on_a_radius(a, b):
+    # On a radius, the hyperbolic distance has a direct 1-D expression.
+    x = np.array([a, 0.0])
+    y = np.array([b, 0.0])
+    expected = 2 * np.arctanh((b - a) / (1 - a * b))
+    assert_allclose(dist.poincare(x, y), expected, rtol=1e-12)
+    assert_allclose(dist.poincare(y, x), expected, rtol=1e-12)
+
+
 def test_euclidean(spatial_data, spatial_distances):
     spatial_check("euclidean", spatial_data, spatial_distances)
 

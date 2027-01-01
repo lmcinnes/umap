@@ -228,7 +228,9 @@ def poincare(u, v):
     sq_u_norm = np.sum(u * u)
     sq_v_norm = np.sum(v * v)
     sq_dist = np.sum(np.power(u - v, 2))
-    return np.arccosh(1 + 2 * (sq_dist / ((1 - sq_u_norm) * (1 - sq_v_norm))))
+    # acosh(1 + 2 * x) loses small distances when the sum rounds to one.
+    scaled = sq_dist / ((1 - sq_u_norm) * (1 - sq_v_norm))
+    return 2 * np.arcsinh(np.sqrt(scaled))
 
 
 @numba.njit()
