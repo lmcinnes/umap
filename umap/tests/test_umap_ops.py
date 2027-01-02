@@ -16,7 +16,7 @@ import scipy.sparse
 import pytest
 import warnings
 from umap.distances import pairwise_special_metric
-from umap.utils import disconnected_vertices, fast_knn_indices
+from umap.utils import average_nn_distance, disconnected_vertices, fast_knn_indices
 from umap.umap_ import init_update
 from scipy.sparse import csr_matrix
 
@@ -1147,3 +1147,29 @@ def test_transform_ignores_disconnected_training_points(compatibility_layout):
     assert np.argmin(np.linalg.norm(data - query, axis=1)) == len(data) - 1
 
     assert np.isfinite(model.transform(query)).all()
+
+
+@pytest.mark.parametrize("isolated_row", [0, 2, 3])
+def test_average_nn_distance_keeps_rows_without_neighbors(isolated_row):
+    # Row ``isolated_row`` has no neighbors; the result should still have one
+    # entry per row, with NaN for the isolated row and a warning about it.
+    dense = np.array(
+        [
+            [0.0, 1.0, 3.0, 0.0],
+            [1.0, 0.0, 0.0, 2.0],
+            [3.0, 0.0, 0.0, 4.0],
+            [0.0, 2.0, 4.0, 0.0],
+        ]
+    )
+    dense[isolated_row, :] = 0.0
+    dense[:, isolated_row] = 0.0
+    graph = csr_matrix(dense)
+
+    with pytest.warns(UserWarning, match="disconnected vertices"):
+        averages = average_nn_distance(graph)
+
+    assert averages.shape == (4,)
+    assert np.isnan(averages[isolated_row])
+    connected = np.arange(4) != isolated_row
+    expected = dense.sum(axis=1)[connected] / (dense != 0).sum(axis=1)[connected]
+    np.testing.assert_allclose(averages[connected], expected)
