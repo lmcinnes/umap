@@ -51,6 +51,20 @@ def test_plot_runs_at_all(mapper, iris, iris_selection):
 
 
 @plot_only
+@pytest.mark.parametrize("color_by", ["labels", "values", None])
+def test_points_alpha(mapper, iris, color_by):
+    from umap import plot as umap_plot
+
+    kwds = {}
+    if color_by == "labels":
+        kwds["labels"] = iris.target
+    elif color_by == "values":
+        kwds["values"] = iris.data[:, 0]
+    ax = umap_plot.points(mapper, alpha=0.3, **kwds)
+    assert ax.collections[0].get_alpha() == 0.3
+
+
+@plot_only
 @pytest.mark.parametrize("interactive_text_search", [False, True])
 def test_show_interactive_plot(mapper, iris, monkeypatch, interactive_text_search):
     from umap import plot as umap_plot

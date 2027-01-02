@@ -476,7 +476,7 @@ def _matplotlib_points(
     else:
 
         color = plt.get_cmap(cmap)(0.5)
-        ax.scatter(points[:, 0], points[:, 1], s=point_size, c=color)
+        ax.scatter(points[:, 0], points[:, 1], s=point_size, c=color, alpha=alpha)
 
     if show_legend and legend_elements is not None:
         ax.legend(handles=legend_elements)
